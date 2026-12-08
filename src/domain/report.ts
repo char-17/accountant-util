@@ -14,10 +14,10 @@ import type {
   ReportRange,
   ReportServiceRow,
 } from "./types";
-import { roundMoney, sumMoney } from "./money";
+import { formatAmount, roundMoney, sumMoney } from "./money";
 
 export const REPORT_BASIS_LABELS: Record<ReportBasis, string> = {
-  work: "Εργασίες", payments: "Εισπράξεις", invoices: "Τιμολόγια",
+  balances: "Υπόλοιπα", work: "Εργασίες", payments: "Εισπράξεις", invoices: "Τιμολόγια",
 };
 
 export const REPORT_PERIOD_LABELS: Record<ReportPeriod, string> = {
@@ -82,11 +82,17 @@ export function reportRangeLabel(range: ReportRange): string {
  * the same work was billed in March and again in June. Amounts are summed per
  * client for the footers.
  */
+export type ReportInput = Pick<MonthlyStatusWithDetails, "clientId" | "clientName" | "taskName" | "taskColor" | "year" | "month" | "amount" | "paidAt" | "invoicedAt" | "isPaid" | "isInvoiced" | "billingReference"> & {
+  id: string | number; invoiceId?: string; documentTotal?: number; documentInvoiced?: number; documentPaid?: number;
+  unmatchedFees?: number | null;
+};
+
 export function buildReport(
-  statuses: MonthlyStatusWithDetails[]
+  statuses: ReportInput[]
 ): ReportClientGroup[] {
   const groups = new Map<number, ReportClientGroup>();
 
+  const countedInvoices = new Set<string>();
   for (const s of statuses) {
     let group = groups.get(s.clientId);
     if (!group) {
@@ -105,6 +111,7 @@ export function buildReport(
     const row: ReportServiceRow = {
       key: `${s.id}`,
       taskName: s.taskName,
+      billingReference: s.billingReference,
       taskColor: s.taskColor,
       year: s.year,
       month: s.month,
@@ -116,6 +123,18 @@ export function buildReport(
     };
     group.rows.push(row);
 
+    if (s.invoiceId) {
+      if (!countedInvoices.has(s.invoiceId)) {
+        countedInvoices.add(s.invoiceId);
+        if (s.unmatchedFees != null) {
+          (group.feeWarnings ??= []).push(`Τιμολόγιο ${s.billingReference}: αναλυτικές αμοιβές ${formatAmount(s.unmatchedFees)} €, σύνολο παραστατικού ${formatAmount(s.documentTotal)} €.`);
+        }
+        group.totalAmount = roundMoney(group.totalAmount + (s.documentTotal ?? 0));
+        group.invoicedAmount = roundMoney(group.invoicedAmount + (s.documentInvoiced ?? 0));
+        group.paidAmount = roundMoney(group.paidAmount + (s.documentPaid ?? 0));
+      }
+      continue;
+    }
     group.totalAmount = roundMoney(group.totalAmount + (amount ?? 0));
     if (row.isPaid) group.paidAmount = roundMoney(group.paidAmount + (amount ?? 0));
     if (row.isInvoiced) group.invoicedAmount = roundMoney(group.invoicedAmount + (amount ?? 0));
@@ -131,6 +150,34 @@ export interface ReportTotals {
   paid: number;
   invoiced: number;
   unpaid: number;
+}
+
+export type AmountSort = "asc" | "desc" | null;
+
+export function orderReportGroups(groups: ReportClientGroup[], basis: ReportBasis, sort: AmountSort) {
+  const direction = sort === "desc" ? -1 : 1;
+  const ordered = groups.map(group => ({
+    ...group,
+    rows: [...group.rows].sort((a, b) => {
+      if (a.month !== b.month) return a.month - b.month;
+      if (sort) return direction * ((a.amount ?? 0) - (b.amount ?? 0));
+      if (basis === "work") return 0;
+      const date = basis === "payments" ? "paidAt" : "invoicedAt";
+      return (a[date] ?? "").localeCompare(b[date] ?? "");
+    }),
+  }));
+  return sort ? ordered.sort((a, b) => direction * (a.totalAmount - b.totalAmount)) : ordered;
+}
+
+export function reportSummary(groups: ReportClientGroup[], basis: ReportBasis): [string, number][] {
+  const totals = reportTotals(groups);
+  switch (basis) {
+    case "work": return [["Αμοιβές", totals.amount], ["Εισπραχθέντα", totals.paid],
+      ["Τιμολογημένα", totals.invoiced], ["Σύνολο προς είσπραξη", totals.unpaid]];
+    case "balances": return [["Υπόλοιπο στο τέλος της περιόδου", totals.amount]];
+    case "payments": return [["Σύνολο εισπράξεων περιόδου", totals.paid]];
+    case "invoices": return [["Συνολική αξία τιμολογίων περιόδου", totals.invoiced]];
+  }
 }
 
 /** Grand totals for the whole report, summed per group so rounding stays stable. */

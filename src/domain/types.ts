@@ -61,6 +61,7 @@ export interface ClientTaskAssignment {
 export type TaskStatus = "pending" | "completed";
 
 export interface MonthlyTaskStatus {
+  billingReference?: string | null;
   id: number;
   clientId: number;
   taskTypeId: number;
@@ -125,7 +126,7 @@ export interface MonthlyStatusWithDetails extends MonthlyTaskStatus {
 /** Which span of months a report covers. */
 export type ReportPeriod = "month" | "quarter" | "year" | "custom";
 
-export type ReportBasis = "work" | "payments" | "invoices";
+export type ReportBasis = "work" | "payments" | "invoices" | "balances";
 
 export interface ReportRange {
   year: number;
@@ -137,6 +138,7 @@ export interface ReportRange {
 
 /** One task row inside a report, already grouped under its client. */
 export interface ReportServiceRow {
+  billingReference?: string | null;
   key: string;
   taskName: string;
   taskColor: string;
@@ -151,6 +153,7 @@ export interface ReportServiceRow {
 
 /** A client with their services underneath, in report order. */
 export interface ReportClientGroup {
+  feeWarnings?: string[];
   clientId: number;
   clientName: string;
   rows: ReportServiceRow[];

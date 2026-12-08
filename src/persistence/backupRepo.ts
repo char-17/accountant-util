@@ -24,6 +24,9 @@ const RESTORE_ORDER = [
   { table: "task_types" },
   { table: "client_task_assignments" },
   { table: "monthly_task_status" },
+  { table: "billing_invoices" },
+  { table: "billing_lines" },
+  { table: "billing_receipts" },
 ] as const;
 
 const SEQUENCE_TABLE = "sqlite_sequence";

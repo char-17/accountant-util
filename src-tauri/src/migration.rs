@@ -9,7 +9,7 @@ const DB_FILE_NAME: &str = "accountant.db";
 
 /// The bundle identifier used before the rename, so the old data is found.
 const LEGACY_DIRECTORY: &str = "com.ariston.tauri-app";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(serde::Serialize)]
 pub struct MigrationResult {
@@ -23,7 +23,10 @@ fn nothing_to_do() -> MigrationResult {
     MigrationResult { migrated: false, warning: None, legacy_location: None }
 }
 
+static MIGRATION_LOCK: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
 async fn migrate_database_file(path: &Path) -> Result<Option<String>, String> {
+    let _guard = MIGRATION_LOCK.lock().await;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true);
@@ -65,9 +68,15 @@ async fn migrate_database_file(path: &Path) -> Result<Option<String>, String> {
         .map_err(|err| format!("Δεν δημιουργήθηκε το αντίγραφο πριν τη migration: {err}"))?;
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|err| format!("Δεν ξεκίνησε η ασφαλής migration: {err}"))?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await
+        .map_err(|err| err.to_string())?;
+    if version >= SCHEMA_VERSION {
+        tx.rollback().await.map_err(|err| err.to_string())?;
+        return Ok(None);
+    }
     let mut failed_drops = Vec::new();
     if version < 1 {
         let migrations = [
@@ -116,9 +125,14 @@ async fn migrate_database_file(path: &Path) -> Result<Option<String>, String> {
     let financial_migrations = [
         "ALTER TABLE monthly_task_status ADD COLUMN corrections_json TEXT NOT NULL DEFAULT '[]'",
     ];
-    for migration in financial_migrations {
+    for migration in financial_migrations.into_iter().filter(|_| version < 2) {
         tx.execute(sqlx::query(migration)).await.map_err(|err| format!("Αποτυχία προσθήκης ιστορικού διορθώσεων: {err}"))?;
     }
+
+    if version < 3 {
+        tx.execute(include_str!("billing_tables.sql")).await.map_err(|err| err.to_string())?;
+    }
+    tx.execute(include_str!("billing.sql")).await.map_err(|err| err.to_string())?;
 
     tx.execute(sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")))
         .await
@@ -238,6 +252,59 @@ pub fn migrate_legacy_database(app: tauri::AppHandle) -> MigrationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::{Connection, SqliteConnection};
+
+    #[test]
+    fn upgrading_v4_keeps_invoices_and_replaces_the_invoice_validation() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "accountant-billing-v4-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join(DB_FILE_NAME);
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+            let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+            connection.execute("CREATE TABLE clients(id INTEGER PRIMARY KEY);
+                CREATE TABLE task_types(id INTEGER PRIMARY KEY,name TEXT);
+                CREATE TABLE monthly_task_status(id INTEGER PRIMARY KEY,client_id INTEGER,task_type_id INTEGER,
+                    year INTEGER,month INTEGER,status TEXT,amount REAL,is_paid INTEGER,is_invoiced INTEGER,
+                    paid_at TEXT,invoiced_at TEXT);
+                INSERT INTO clients VALUES(1);
+                INSERT INTO task_types VALUES(1,'Service');
+                INSERT INTO monthly_task_status VALUES(1,1,1,2024,1,'completed',120,0,1,NULL,'2024-02-01');
+                INSERT INTO monthly_task_status VALUES(2,1,1,2024,2,'completed',120,0,0,NULL,NULL);").await.unwrap();
+            connection.execute(include_str!("billing_tables.sql")).await.unwrap();
+            connection.execute("CREATE VIEW bill_month AS SELECT NULL AS id;
+                CREATE TRIGGER bill_month_write INSTEAD OF INSERT ON bill_month BEGIN SELECT 1; END;
+                CREATE VIEW collect_invoice AS SELECT NULL AS id;
+                CREATE TRIGGER settle_billing_services AFTER INSERT ON billing_receipts BEGIN SELECT 1; END;
+                INSERT INTO billing_invoices(id,client_id,reference,issued,total) VALUES('old',1,'A-1','2024-02-01',10000);
+                INSERT INTO billing_lines VALUES('old',1,'Service',2024,1,12000);
+                INSERT INTO billing_receipts VALUES('receipt','old','2024-02-02',2000,'Cash');
+                PRAGMA user_version=4;").await.unwrap();
+            connection.close().await.unwrap();
+
+            migrate_database_file(&path).await.unwrap();
+            let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+            let totals: (i64, i64, i64) = sqlx::query_as(
+                "SELECT i.total,l.cents,r.cents FROM billing_invoices i
+                 JOIN billing_lines l ON l.invoice_id=i.id JOIN billing_receipts r ON r.invoice_id=i.id"
+            ).fetch_one(&mut connection).await.unwrap();
+            assert_eq!(totals, (10000, 12000, 2000));
+            let error = connection.execute(r#"INSERT INTO bill_month
+                VALUES('new',1,2024,2,'A-2','2024-02-29',10000,
+                '[{"id":2,"before":120,"wasPaid":0,"fee":12000}]',0,'Cash')"#).await.unwrap_err();
+            assert!(error.to_string().contains("αναλυτικών αμοιβών"));
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM billing_invoices")
+                .fetch_one(&mut connection).await.unwrap();
+            assert_eq!(count, 1);
+            connection.close().await.unwrap();
+            for entry in fs::read_dir(&dir).unwrap() {
+                fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            fs::remove_dir(dir).unwrap();
+        });
+    }
 
     #[test]
     fn upgrading_v1_preserves_finances_and_snapshots_once() {
@@ -248,20 +315,20 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             let path = dir.join(DB_FILE_NAME);
             let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
-            let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options.clone()).await.unwrap();
-            pool.execute("CREATE TABLE monthly_task_status (amount REAL, is_paid INTEGER, paid_at TEXT, is_invoiced INTEGER, invoiced_at TEXT, status TEXT)").await.unwrap();
-            pool.execute("INSERT INTO monthly_task_status VALUES (95.5, 1, '2026-10-18', 1, '2026-09-29', 'pending')").await.unwrap();
-            pool.execute("PRAGMA user_version=1").await.unwrap();
-            pool.close().await;
+            let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+            connection.execute("CREATE TABLE monthly_task_status (amount REAL, is_paid INTEGER, paid_at TEXT, is_invoiced INTEGER, invoiced_at TEXT, status TEXT)").await.unwrap();
+            connection.execute("INSERT INTO monthly_task_status VALUES (95.5, 1, '2026-10-18', 1, '2026-09-29', 'pending')").await.unwrap();
+            connection.execute("PRAGMA user_version=1").await.unwrap();
+            connection.close().await.unwrap();
 
             migrate_database_file(&path).await.unwrap();
             migrate_database_file(&path).await.unwrap();
-            let pool = SqlitePoolOptions::new().connect_with(options).await.unwrap();
-            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&pool).await.unwrap();
+            let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut connection).await.unwrap();
             assert_eq!(version, SCHEMA_VERSION);
-            let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM monthly_task_status WHERE amount=95.5 AND is_paid=1 AND paid_at='2026-10-18' AND is_invoiced=1 AND invoiced_at='2026-09-29' AND status='pending' AND corrections_json='[]'").fetch_one(&pool).await.unwrap();
+            let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM monthly_task_status WHERE amount=95.5 AND is_paid=1 AND paid_at='2026-10-18' AND is_invoiced=1 AND invoiced_at='2026-09-29' AND status='pending' AND corrections_json='[]'").fetch_one(&mut connection).await.unwrap();
             assert_eq!(preserved, 1);
-            pool.close().await;
+            connection.close().await.unwrap();
 
             let snapshots: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
                 .filter(|file| file.file_name().unwrap().to_string_lossy().starts_with("accountant.db.pre-migration-")).collect();

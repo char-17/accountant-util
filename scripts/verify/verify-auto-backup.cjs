@@ -43,6 +43,8 @@ console.log('1) before 3 PM nothing is owed, even with an old backup present');
 {
   const plan = planAutoBackup(at(9, 23, 9), at(9, 22, 15), HOUR);
   checkEq('not due in the morning', plan.dueNow, false);
+  const missed = planAutoBackup(at(9, 23, 8), at(9, 20, 15), HOUR);
+  checkEq('missed days are made up on morning startup', missed.dueNow, true);
   checkEq('waits for today\'s 3 PM', plan.nextAt, at(9, 23, 15));
 }
 

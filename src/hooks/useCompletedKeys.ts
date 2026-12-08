@@ -1,10 +1,10 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import type Database from "@tauri-apps/plugin-sql";
 import * as statusRepo from "../persistence/statusRepo";
 
 interface UseCompletedKeysResult {
   /** "clientId:taskTypeId:year:month" for every completed task in the given months. */
-  keys: Set<string>;
+  keys: Set<string> | null;
   refresh: () => void;
 }
 
@@ -18,25 +18,21 @@ interface UseCompletedKeysResult {
  */
 export function useCompletedKeys(
   db: Database | null,
-  year: number,
-  months: number[]
+  year: number
 ): UseCompletedKeysResult {
-  const [keys, setKeys] = useState<Set<string>>(new Set());
+  const [result, setResult] = useState<{
+    db: Database; year: number; nonce: number; keys: Set<string>;
+  } | null>(null);
   const [nonce, setNonce] = useState(0);
-
-  // The months arrive as a new array each render, so the list is joined into a
-  // stable key instead of being used as a dependency directly.
-  const monthKey = [...months].sort((a, b) => a - b).join(",");
-
-  const load = useCallback(async () => {
-    if (!db) return;
-    const list = monthKey === "" ? [] : monthKey.split(",").map(Number);
-    setKeys(await statusRepo.getCompletedKeys(db, year, list));
-  }, [db, year, monthKey]);
-
   useEffect(() => {
-    void load();
-  }, [load, nonce]);
+    if (!db) return;
+    let active = true;
+    void statusRepo.getCompletedKeys(db, year).then(keys => {
+      if (active) setResult({ db, year, nonce, keys });
+    }).catch(() => { if (active) setResult(null); });
+    return () => { active = false; };
+  }, [db, year, nonce]);
 
-  return { keys, refresh: () => setNonce((n) => n + 1) };
+  const keys = result && result.db === db && result.year === year && result.nonce === nonce ? result.keys : null;
+  return { keys, refresh: () => setNonce(n => n + 1) };
 }

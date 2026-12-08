@@ -287,25 +287,56 @@ pub async fn restore_database_file<R: Runtime>(
     source_path: String,
 ) -> Result<BackupCounts, String> {
     let source = PathBuf::from(&source_path);
-    let counts = count_backup_file(&source).await?;
-    let app_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|err| format!("Δεν ήταν δυνατός ο εντοπισμός της βάσης: {err}"))?;
-    fs::create_dir_all(&app_dir).map_err(|err| format!("Δεν ήταν δυνατή η δημιουργία του φακέλου βάσης: {err}"))?;
-    let live = app_dir.join("accountant.db");
-    if source == live {
-        return Err("Το αρχείο αντιγράφου είναι ήδη η ενεργή βάση δεδομένων.".to_string());
+    let source_absolute = source.canonicalize().map_err(|err| format!("Backup not found: {err}"))?;
+    let live_dir = app.path().app_config_dir().map_err(|err| format!("Database directory unavailable: {err}"))?;
+    fs::create_dir_all(&live_dir).map_err(|err| format!("Database directory unavailable: {err}"))?;
+    let live = live_dir.join("accountant.db");
+    if live.exists() && source_absolute == live.canonicalize().unwrap_or(live.clone()) {
+        return Err("The selected backup is the live database.".to_string());
+    }
+
+    // VACUUM INTO reads a consistent view of the selected database, including committed WAL pages.
+    let snapshot = std::env::temp_dir().join(format!("accountant-restore-{}-{}.db", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&source_absolute).read_only(true).create_if_missing(false);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await
+        .map_err(|err| format!("Backup could not be opened: {err}"))?;
+    let quoted = snapshot.to_string_lossy().replace('\'', "''");
+    let result = sqlx::query(&format!("VACUUM INTO '{quoted}'")).execute(&pool).await;
+    pool.close().await;
+    if let Err(err) = result {
+        let _ = fs::remove_file(&snapshot);
+        return Err(format!("A consistent restore snapshot could not be created: {err}"));
+    }
+    let counts = match count_backup_file(&snapshot).await {
+        Ok(counts) => counts,
+        Err(err) => { let _ = fs::remove_file(&snapshot); return Err(err); }
+    };
+
+    let staging = live.with_extension("restore-staging.db");
+    if let Err(err) = fs::copy(&snapshot, &staging) {
+        let _ = fs::remove_file(&snapshot);
+        return Err(format!("Restore staging failed: {err}"));
+    }
+    let previous = live.with_extension("restore-previous.db");
+    if live.exists() {
+        if let Err(err) = fs::rename(&live, &previous) {
+            let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(&snapshot);
+            return Err(format!("The current database could not be preserved: {err}"));
+        }
+    }
+    if let Err(err) = fs::rename(&staging, &live) {
+        if previous.exists() { let _ = fs::rename(&previous, &live); }
+        let _ = fs::remove_file(&staging);
+        let _ = fs::remove_file(&snapshot);
+        return Err(format!("Database restore failed: {err}"));
     }
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{}", live.to_string_lossy(), suffix));
-        if sidecar.exists() {
-            fs::remove_file(&sidecar)
-                .map_err(|err| format!("Δεν ήταν δυνατή η αφαίρεση προσωρινού αρχείου βάσης: {err}"))?;
-        }
+        if sidecar.exists() { fs::remove_file(&sidecar).map_err(|err| format!("Stale database sidecar could not be removed: {err}"))?; }
     }
-    fs::copy(&source, &live)
-        .map_err(|err| format!("Δεν ήταν δυνατή η αντικατάσταση της βάσης: {err}"))?;
+    let _ = fs::remove_file(previous);
+    let _ = fs::remove_file(snapshot);
     Ok(counts)
 }
 
@@ -522,5 +553,62 @@ mod tests {
         assert!(value["lastAutoMs"].as_i64().unwrap_or(0) > 0, "got {value}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_snapshot_includes_committed_rows_still_in_the_source_wal() {
+        tauri::async_runtime::block_on(async {
+            let root = scratch("wal-restore");
+            let source = root.join("source.db");
+            let snapshot = root.join("snapshot.db");
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&source)
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .pragma("wal_autocheckpoint", "0");
+            let writer = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            for statement in [
+                "CREATE TABLE clients (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE task_types (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE monthly_task_status (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE professions (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE client_task_assignments (id INTEGER PRIMARY KEY)",
+            ] {
+                sqlx::query(statement).execute(&writer).await.unwrap();
+            }
+            sqlx::query("INSERT INTO clients (id) VALUES (1)")
+                .execute(&writer)
+                .await
+                .unwrap();
+            assert!(source.with_extension("db-wal").exists(), "committed data should still be in the WAL");
+
+            // This mirrors restore_database_file: read the selected database
+            // through a read-only pool, then materialise a standalone copy.
+            let reader_options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&source)
+                .read_only(true)
+                .create_if_missing(false);
+            let reader = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(reader_options)
+                .await
+                .unwrap();
+            let quoted = snapshot.to_string_lossy().replace('\'', "''");
+            sqlx::query(&format!("VACUUM INTO '{quoted}'"))
+                .execute(&reader)
+                .await
+                .unwrap();
+            reader.close().await;
+
+            let counts = count_backup_file(&snapshot).await.unwrap();
+            assert_eq!(counts.clients, 1, "snapshot retains the committed WAL row");
+
+            writer.close().await;
+            let _ = fs::remove_dir_all(root);
+        });
     }
 }

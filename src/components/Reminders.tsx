@@ -5,6 +5,7 @@ import { PERIODICITY_LABELS } from "../domain/recurrence";
 import { getReminderCandidates, type ReminderCandidate } from "../domain/notifications";
 
 interface RemindersProps {
+  today?: Date;
   /** Fold the entire panel in the compact worklist layout. */
   collapsible?: boolean;
   assignments: ClientTaskWithTask[];
@@ -33,6 +34,7 @@ interface ReminderItem {
  * Sorted by urgency so the most pressing item is first.
  */
 export function Reminders({
+  today,
   collapsible = false,
   assignments,
   completedKeys,
@@ -40,7 +42,7 @@ export function Reminders({
 }: RemindersProps) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
-  const now = useMemo(() => new Date(), []);
+  const now = useMemo(() => today ?? new Date(), [today]);
 
   const items = useMemo<ReminderItem[]>(() => {
     return getReminderCandidates(assignments, completedKeys, now)

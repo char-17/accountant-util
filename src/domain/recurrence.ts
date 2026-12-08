@@ -87,9 +87,7 @@ export function currentDeadline(
       const dueOn = toIso(year, month, assignment.dueDay);
       // Not yet started if the due date falls before the assignment began.
       if (dueOn < assignment.startDate) {
-        month -= 1;
-        if (month < 1) { month = 12; year -= 1; }
-        continue;
+        return null;
       }
 
       return buildDeadline(year, month, dueOn, reminderDays, todayIso);

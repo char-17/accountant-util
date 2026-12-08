@@ -1,8 +1,10 @@
 import { displayDate } from "../domain/dates";
 import { Fragment, useRef, useState } from "react";
-import type { ReportBasis, ReportClientGroup, ReportPeriod, ReportServiceRow } from "../domain/types";
+import type { ReportBasis, ReportClientGroup, ReportPeriod } from "../domain/types";
 import {
   reportTotals,
+  reportSummary,
+  type AmountSort,
   REPORT_PERIOD_LABELS,
   normalizeCustomRange,
   rangeForPeriod,
@@ -13,6 +15,10 @@ import { ClientFilterSelect } from "./WorklistFiltersBar";
 import { formatAmount } from "../domain/money";
 
 interface ReportsViewProps {
+  selectedClientId: number | null;
+  onClientChange: (id: number | null) => void;
+  amountSort: AmountSort;
+  cycleAmountSort: () => void;
   basis: ReportBasis;
   onBasisChange: (basis: ReportBasis) => void;
   invoicedUnpaid: boolean;
@@ -55,6 +61,7 @@ const MONTH_OPTIONS = [
  * amount and dates for each service.
  */
 export function ReportsView({
+  selectedClientId = null, onClientChange, amountSort = null, cycleAmountSort,
   error,
   onRetry,
   groups, clients, basis, onBasisChange, invoicedUnpaid, onInvoicedUnpaidChange,
@@ -77,9 +84,6 @@ export function ReportsView({
   // together: clicking one client opened and closed all of them at once, which
   // is what it used to do.
   const [expandedIds, setExpandedIds] = useState<Set<number> | null>(null);
-  const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
-  const [amountSort, setAmountSort] = useState<"asc" | "desc" | null>(null);
-
   // A new report starts fully open again. Adjusted during render rather than in
   // an effect: an effect would run after paint, so the previous period's
   // collapsed rows would flash on screen for a frame before being reset.
@@ -108,34 +112,8 @@ export function ReportsView({
     ? normalizeCustomRange(year, customFrom, customTo) : rangeForPeriod(period, year, month);
   const work = basis === "work";
   const multipleMonths = range.fromMonth !== range.toMonth;
-  const visibleGroups = selectedClientId === null
-    ? groups
-    : groups.filter((group) => group.clientId === selectedClientId);
-  const totals = reportTotals(visibleGroups);
-  const summaries: Record<ReportBasis, [string, number][]> = {
-    work: [
-      ["Αμοιβές", totals.amount],
-      ["Εισπραχθέντα", totals.paid],
-      ["Τιμολογημένα", totals.invoiced],
-      ["Σύνολο προς είσπραξη", totals.unpaid],
-    ],
-    payments: [["Σύνολο εισπράξεων περιόδου", totals.paid]],
-    invoices: [["Σύνολο τιμολογημένων περιόδου", totals.invoiced]],
-  };
-  const hasVisibleRows = visibleGroups.length > 0;
-  const orderedGroups = amountSort === null
-    ? visibleGroups
-    : [...visibleGroups]
-        .sort((a, b) => {
-          const difference = a.totalAmount - b.totalAmount;
-          return amountSort === "asc" ? difference : -difference;
-        });
-
-  const cycleAmountSort = () => {
-    setAmountSort((current) =>
-      current === null ? "asc" : current === "asc" ? "desc" : null
-    );
-  };
+  const sortLabel = amountSort === "desc" ? "Κατάργηση ταξινόμησης" :
+    `Ταξινόμηση ποσού ${amountSort === "asc" ? "φθίνουσα" : "αύξουσα"}`;
 
   // Prints the page, not the app: the report is laid out for the screen, so the
   // controls, the totals strip and the client rows all have to say whether they
@@ -226,7 +204,7 @@ export function ReportsView({
         <ClientFilterSelect
           value={selectedClientId}
           options={clients}
-          onChange={setSelectedClientId}
+          onChange={onClientChange}
           allLabel="Όλοι οι πελάτες"
           searchLabel="Αναζήτηση πελάτη..."
           listLabel="Φίλτρο αναφορών ανά πελάτη"
@@ -242,7 +220,7 @@ export function ReportsView({
         {work && invoicedUnpaid && " · Τιμολογημένα προς είσπραξη"}</p>
       {!loading && !error && (
         <dl className="reports-totals" aria-label="Οικονομικά σύνολα">
-          {summaries[basis].map(([label, value]) => (
+          {reportSummary(groups, basis).map(([label, value]) => (
             <div key={label} className="report-total">
               <dt className="report-total-label">{label}</dt>
               <dd className="report-total-value">{formatAmount(value)} €</dd>
@@ -254,7 +232,7 @@ export function ReportsView({
         <p className="empty-message">Φόρτωση...</p>
       ) : error ? (
         <p role="alert">{error} <button onClick={onRetry}>Επανάληψη</button></p>
-      ) : isEmpty || !hasVisibleRows ? (
+      ) : isEmpty || groups.length === 0 ? (
         <p className="empty-message">
           {selectedClientId !== null ? "Καμία κίνηση για τον επιλεγμένο πελάτη στην περίοδο."
             : work && !invoicedUnpaid ? `Δεν υπάρχουν εργασίες για την περίοδο ${reportRangeLabel(range)}.`
@@ -272,8 +250,8 @@ export function ReportsView({
                     type="button"
                     className="report-sort-button"
                     onClick={cycleAmountSort}
-                    aria-label={`Ταξινόμηση ποσού ${amountSort === "asc" ? "φθίνουσα" : "αύξουσα"}`}
-                    title="Ταξινόμηση με βάση το ποσό"
+                    aria-label={sortLabel}
+                    title={sortLabel}
                   >
                     <span>ΠΟΣΟ</span>
                     <span className="report-sort-arrows" aria-hidden="true">
@@ -282,14 +260,14 @@ export function ReportsView({
                   </button>
                 </th>
                 {work && <th scope="col">ΠΡΟΣ ΕΙΣΠΡΑΞΗ</th>}
-                {basis !== "invoices" && <th scope="col">ΗΜΕΡΟΜΗΝΙΑ ΕΙΣΠΡΑΞΗΣ</th>}
+                {(basis === "payments" || work) && <th scope="col">ΗΜΕΡΟΜΗΝΙΑ ΕΙΣΠΡΑΞΗΣ</th>}
                 {basis !== "payments" && <th scope="col">ΗΜΕΡΟΜΗΝΙΑ ΕΚΔΟΣΗΣ ΤΙΜΟΛΟΓΙΟΥ</th>}
               </tr>
             </thead>
-            {orderedGroups.map((group) => (
+            {groups.map((group) => (
               <ReportGroupRow
                 key={group.clientId}
-                group={group} basis={basis} multipleMonths={multipleMonths} amountSort={amountSort}
+                group={group} basis={basis} multipleMonths={multipleMonths}
                 expanded={isExpanded(group.clientId)}
                 onToggle={() => toggleClient(group.clientId)}
               />
@@ -304,28 +282,14 @@ export function ReportsView({
 interface ReportGroupRowProps {
   basis: ReportBasis;
   multipleMonths: boolean;
-  amountSort: "asc" | "desc" | null;
   group: ReportClientGroup;
   expanded: boolean;
   onToggle: () => void;
 }
 
-function monthOfRow(row: ReportServiceRow, basis: ReportBasis) {
-  if (basis === "work") return row.month;
-  return Number((basis === "payments" ? row.paidAt : row.invoicedAt)?.slice(5, 7));
-}
-
-function ReportGroupRow({ group, basis, multipleMonths, amountSort, expanded, onToggle }: ReportGroupRowProps) {
+function ReportGroupRow({ group, basis, multipleMonths, expanded, onToggle }: ReportGroupRowProps) {
   const work = basis === "work";
-  const rows = [...group.rows].sort((a, b) => {
-    const months = monthOfRow(a, basis) - monthOfRow(b, basis);
-    if (months) return months;
-    if (amountSort) return ((a.amount ?? 0) - (b.amount ?? 0)) * (amountSort === "asc" ? 1 : -1);
-    if (work) return 0;
-    const first = basis === "payments" ? a.paidAt : a.invoicedAt;
-    const second = basis === "payments" ? b.paidAt : b.invoicedAt;
-    return (first ?? "").localeCompare(second ?? "");
-  });
+  const rows = group.rows;
   return (
     <tbody>
       <tr className="report-client-row">
@@ -341,12 +305,15 @@ function ReportGroupRow({ group, basis, multipleMonths, amountSort, expanded, on
         {work && <td className="report-amount report-outstanding">{formatAmount(reportTotals([group]).unpaid)} €</td>}
         <td colSpan={work ? 2 : 1} />
       </tr>
+      {group.feeWarnings?.map(message =>
+        <tr key={message}><td colSpan={work ? 5 : 3}>{message}</td></tr>
+      )}
 
       {expanded &&
         rows.map((row, index) => (
           <Fragment key={row.key}>
-            {multipleMonths && (index === 0 || monthOfRow(row, basis) !== monthOfRow(rows[index - 1], basis)) &&
-              <tr className="report-month-row"><th colSpan={work ? 5 : 3}>{MONTH_OPTIONS[monthOfRow(row, basis) - 1]?.label}</th></tr>}
+            {multipleMonths && basis !== "balances" && (index === 0 || row.month !== rows[index - 1].month) &&
+              <tr className="report-month-row"><th colSpan={work ? 5 : 3}>{MONTH_OPTIONS[row.month - 1]?.label}</th></tr>}
             <tr className="report-service-row">
               <td className="report-service-name">
                 <span
@@ -354,12 +321,12 @@ function ReportGroupRow({ group, basis, multipleMonths, amountSort, expanded, on
                   style={{ backgroundColor: row.taskColor }}
                   aria-hidden="true"
                 />
-                <span className="report-service-label">{row.taskName}</span>
+                <span className="report-service-label">{row.taskName}{row.billingReference && " · Τιμολόγιο " + row.billingReference}</span>
               </td>
               <td className="report-amount">{row.amount == null ? "Χωρίς ποσό" : formatAmount(row.amount) + " €"}</td>
-              {work && <td className="report-amount report-outstanding">{!row.isPaid && row.amount == null
+              {work && <td className="report-amount report-outstanding">{row.billingReference ? "Ανά τιμολόγιο" : !row.isPaid && row.amount == null
                 ? "—" : formatAmount(row.isPaid ? 0 : row.amount ?? 0) + " €"}</td>}
-              {basis !== "invoices" && <td className="report-date">{displayDate(row.paidAt, row.isPaid ? "Εισπράχθηκε · λείπει ημερομηνία" : "—")}</td>}
+              {(basis === "payments" || work) && <td className="report-date">{work && row.billingReference ? "Στο τιμολόγιο" : displayDate(row.paidAt, row.isPaid ? "Εισπράχθηκε · λείπει ημερομηνία" : "—")}</td>}
               {basis !== "payments" && <td className="report-date">{displayDate(row.invoicedAt, row.isInvoiced ? "Τιμολογήθηκε · λείπει ημερομηνία" : "—")}</td>}
             </tr>
           </Fragment>

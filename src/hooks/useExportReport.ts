@@ -1,19 +1,12 @@
 import { useCallback, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
-import type { MonthlyStatusWithDetails, MonthlySummary } from "../domain/types";
-import { buildCsvReport, reportFileName } from "../domain/exportReport";
+import { reportFileName } from "../domain/exportReport";
 
 interface UseExportReportResult {
   exporting: boolean;
   /** Resolves to the saved path, or null when the user cancelled the dialog. */
-  exportCsv: (options: {
-    year: number;
-    month: number;
-    statuses: MonthlyStatusWithDetails[];
-    summary: MonthlySummary;
-    filterDescription?: string;
-  }) => Promise<string | null>;
+  exportCsv: (csv: string) => Promise<string | null>;
 }
 
 /**
@@ -24,7 +17,7 @@ interface UseExportReportResult {
 export function useExportReport(): UseExportReportResult {
   const [exporting, setExporting] = useState(false);
 
-  const exportCsv = useCallback<UseExportReportResult["exportCsv"]>(async (options) => {
+  const exportCsv = useCallback<UseExportReportResult["exportCsv"]>(async (csv) => {
     const defaultPath = reportFileName("csv");
 
     const target = await save({
@@ -37,7 +30,6 @@ export function useExportReport(): UseExportReportResult {
 
     setExporting(true);
     try {
-      const csv = buildCsvReport(options);
       await writeTextFile(target, csv);
     } finally {
       setExporting(false);

@@ -103,7 +103,14 @@ export function ClientList({
               className={`client-item ${selectedClientId === client.id ? "selected" : ""}`}
               onClick={() => onSelectClient(client.id)}
               onDoubleClick={() => onOpenClient(client.id)}
-              title="Άνοιγμα καρτέλας με διπλό κλικ"
+              onKeyDown={event => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  onOpenClient(client.id);
+                }
+              }}
+              aria-keyshortcuts="Enter"
+              title="Άνοιγμα καρτέλας με Enter ή διπλό κλικ"
             >
               <span className="client-name">{client.name}</span>
             </button>

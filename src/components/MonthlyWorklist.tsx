@@ -1,4 +1,5 @@
 import { displayDate, greekDateOptions } from "../domain/dates";
+import type { BillingAction } from "../domain/billing";
 import { useState } from "react";
 import type { SaveFinance } from "../domain/taskFinance";
 import type { ReactNode } from "react";
@@ -38,6 +39,7 @@ interface MonthlyWorklistProps {
   /** Client to pulse, so an incoming reminder can point at the right card. */
   highlightClientId?: number | null;
   onSaveFinance: SaveFinance;
+  onBilling: (id: number, name: string, action: BillingAction) => void;
 }
 
 /** The change awaiting the user's confirmation. */
@@ -86,6 +88,7 @@ export function MonthlyWorklist({
   onOpenClient,
   highlightClientId,
   onSaveFinance,
+  onBilling,
 }: MonthlyWorklistProps) {
   const [pending, setPending] = useState<PendingChange | null>(null);
   const [saving, setSaving] = useState(false);
@@ -134,6 +137,14 @@ export function MonthlyWorklist({
     />
   );
 
+  function billingActions(id: number, name: string) {
+    return <div className="worklist-billing-actions">
+      <button type="button" className="btn-secondary" onClick={() => onBilling(id, name, "invoice")}>Τιμολόγηση μήνα</button>
+      <button type="button" className="btn-secondary" onClick={() => onBilling(id, name, "receipt")}>Νέα είσπραξη</button>
+    </div>;
+  }
+  const filteredClient = clientOptions.find(client => client.id === filters.clientId);
+
   if (statuses.length === 0) {
     // Distinguish "the month is genuinely empty" from "the filters excluded
     // everything", which is a different situation for the user.
@@ -146,6 +157,7 @@ export function MonthlyWorklist({
           {overview}
           {isFiltered && filterBar}
         </div>
+        {filteredClient && billingActions(filteredClient.id, filteredClient.name)}
         {isFiltered ? (
           <>
             <p className="empty-message">
@@ -199,18 +211,27 @@ export function MonthlyWorklist({
             >
               {/* The name is a button, so it is reachable by keyboard and on
                   touch. A double click also opens the tab, for the mouse. */}
-              <button
-                className="worklist-client-name"
-                onClick={() => onSelectClient(clientId)}
-                onDoubleClick={() => onOpenClient(clientId)}
-                title="Επιλογή πελάτη · διπλό κλικ ανοίγει την καρτέλα"
-              >
-                {group.name}
-                <span className={`worklist-count ${allDone ? "done" : ""}`}>
-                  {done}/{group.items.length}
-                </span>
-              </button>
-
+              <div className="worklist-client-heading">
+                <button
+                  className="worklist-client-name"
+                  onClick={() => onSelectClient(clientId)}
+                  onDoubleClick={() => onOpenClient(clientId)}
+                  onKeyDown={event => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      onOpenClient(clientId);
+                    }
+                  }}
+                  aria-keyshortcuts="Enter"
+                  title="Επιλογή πελάτη · Enter ή διπλό κλικ για άνοιγμα καρτέλας"
+                >
+                  {group.name}
+                  <span className={`worklist-count ${allDone ? "done" : ""}`}>
+                    {done}/{group.items.length}
+                  </span>
+                </button>
+                {billingActions(clientId, group.name)}
+              </div>
               <ul className="worklist-items">
                 {group.items.map((item) => (
                   <li

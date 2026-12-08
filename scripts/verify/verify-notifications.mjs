@@ -210,6 +210,12 @@ export { state } from ${JSON.stringify(stub)};
   );
   checkEq("completed quarterly work is excluded", completed.length, 3);
   check("inactive assignments are excluded", !candidates.some((item) => item.assignment.id === 5));
+  const inactiveTask = ui.getReminderCandidates([assignment({ taskIsActive: false })], new Set(), new Date(2026, 2, 5));
+  checkEq("inactive task types do not create reminders", inactiveTask.length, 0);
+  const overdueMonthly = ui.getReminderCandidates([monthly], new Set(), new Date(2026, 2, 30));
+  checkEq("unfinished monthly task stays overdue after its deadline", overdueMonthly[0]?.deadline.dueOn, "2026-03-10");
+  const completedMonthly = ui.getReminderCandidates([monthly], new Set(["101:201:2026:3"]), new Date(2026, 2, 30));
+  checkEq("completed monthly task advances to the next period", completedMonthly.length, 0);
 
   function Harness({ enabled }) {
     latest = ui.useDesktopNotifications(enabled);

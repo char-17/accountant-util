@@ -37,9 +37,11 @@ export function parseAmount(input: string): number | null {
   // "1234.56" have to be understood. A trailing comma ("120,") is what the field
   // holds while the cents are still being typed, and a leading dot (".5") is a
   // normal way to write a fraction, so both are accepted rather than rejected.
-  const normalized = text.includes(",") && text.lastIndexOf(",") > text.lastIndexOf(".")
+  const greek = /^(\d{1,3}(?:\.\d{3})+|\d+)(?:,\d*)?$/.test(text);
+  const english = /^(\d{1,3}(?:,\d{3})+|\d+|\.\d+)(?:\.\d*)?$/.test(text);
+  const normalized = greek && (text.includes(",") || /\.\d{3}(?:\.|$)/.test(text))
     ? text.replace(/\./g, "").replace(",", ".")
-    : text.replace(/,/g, "");
+    : english ? text.replace(/,/g, "") : "";
 
   // One separator at most, and at least one digit somewhere: "12", "12.", "12,5"
   // and ".5" are all amounts in progress, "1.2.3" and "" are not.

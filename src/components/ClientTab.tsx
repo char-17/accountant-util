@@ -1,4 +1,5 @@
 import { displayDate } from "../domain/dates";
+import { localDate } from "../domain/taskFinance";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type Database from "@tauri-apps/plugin-sql";
 import type { Client, TaskType, Profession, Periodicity } from "../domain/types";
@@ -86,7 +87,7 @@ export function ClientTab({ db, client, tasks, professions, onClose, onUpdate, o
     setAddHint("");
     setAssignmentError("");
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = localDate();
       await assignmentRepo.createAssignment(db, client.id, Number(newTaskTypeId), today, {
         periodicity: newPeriodicity,
         dueDay: Number(newDueDay),

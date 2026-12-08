@@ -149,8 +149,8 @@ export function ClientForm({
         // null, not undefined: an empty picker is a real instruction to clear
         // the client's profession, and undefined would mean "leave it alone".
         professionId: form.professionId === "" ? null : Number(form.professionId),
-        taxId: form.taxId || undefined,
-        notes: form.notes || undefined,
+        taxId: form.taxId.trim(),
+        notes: form.notes.trim(),
       });
       // Only reset when creating. On edit the caller owns the record, and
       // clearing here would blank the fields the user is looking at.

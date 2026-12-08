@@ -57,11 +57,11 @@ export async function updateClient(
   await db.execute(
     `UPDATE clients SET
        name = COALESCE($1, name),
-       tax_id = COALESCE($3, tax_id),
-       notes = COALESCE($4, notes),
+       tax_id = CASE WHEN $3 IS NULL THEN tax_id ELSE NULLIF($3, '') END,
+       notes = CASE WHEN $4 IS NULL THEN notes ELSE NULLIF($4, '') END,
        -- Assigned through a flag rather than COALESCE: clearing a client's
        -- profession is a real action, and COALESCE would read null as "leave
-       -- it alone", so the field could never be emptied. $6 says whether the
+       -- it alone", so the field could never be emptied. The flag says whether the
        -- caller mentioned the field at all.
        profession_id = CASE WHEN $6 = 1 THEN $2 ELSE profession_id END,
        updated_at = datetime('now')
@@ -69,8 +69,8 @@ export async function updateClient(
     [
       data.name?.trim() || null,
       data.professionId ?? null,
-      data.taxId === undefined ? null : data.taxId?.trim() || null,
-      data.notes === undefined ? null : data.notes?.trim() || null,
+      data.taxId?.trim() ?? null,
+      data.notes?.trim() ?? null,
       id,
       data.professionId === undefined ? 0 : 1,
     ]

@@ -55,6 +55,11 @@ export function TaskPaymentRow({ item, onSave }: TaskPaymentRowProps) {
     setDialog({ action, item, amount: amountText });
   }
 
+  if (item.billingReference) return <div className="task-finance-status">
+    <span>Τιμολόγιο {item.billingReference}</span>
+    <span>Κινήσεις και υπόλοιπο στις Αναφορές</span>
+  </div>;
+
   return (
     <div className="task-payment">
       <div className="task-payment-fields">

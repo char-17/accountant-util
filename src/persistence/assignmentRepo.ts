@@ -50,7 +50,7 @@ export async function getAllActiveAssignments(
   db: Database
 ): Promise<ClientTaskWithTask[]> {
   return db.select<ClientTaskWithTask[]>(
-    `${ASSIGNMENT_QUERY} WHERE a.is_active = 1 ORDER BY c.name, t.name`
+    `${ASSIGNMENT_QUERY} WHERE a.is_active = 1 AND t.is_active = 1 ORDER BY c.name, t.name`
   );
 }
 

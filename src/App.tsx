@@ -18,12 +18,16 @@ import { ProfessionCatalog } from "./components/ProfessionCatalog";
 import { FileMenu } from "./components/FileMenu";
 import { SettingsMenu } from "./components/SettingsMenu";
 import { Reminders } from "./components/Reminders";
+import { MonthlyBillingDialog } from "./components/MonthlyBillingDialog";
+import type { BillingAction } from "./domain/billing";
 import { MonthlyWorklist } from "./components/MonthlyWorklist";
 import { ReportsView } from "./components/ReportsView";
 import { Toaster } from "./components/Toaster";
 import { useToasts } from "./hooks/useToasts";
 import { useWorklistFilters } from "./hooks/useWorklistFilters";
 import { useExportReport } from "./hooks/useExportReport";
+import { buildCsvReport, buildFinancialCsv } from "./domain/exportReport";
+import { REPORT_BASIS_LABELS, reportRangeLabel } from "./domain/report";
 import { useBackup } from "./hooks/useBackup";
 import { useAutoBackup } from "./hooks/useAutoBackup";
 import { CloseGuard } from "./components/CloseGuard";
@@ -31,10 +35,10 @@ import { UpdateDialog } from "./components/UpdateDialog";
 import { useAutoUpdate } from "./hooks/useAutoUpdate";
 import { useDesktopNotifications } from "./hooks/useDesktopNotifications";
 import { recordVersionLaunch } from "./appInfo";
-import { currentDeadline } from "./domain/recurrence";
 import { getReminderCandidates } from "./domain/notifications";
 import { HIGHLIGHT_PULSE_MS, UPDATE_CHECK_DELAY_MS, UPDATE_POLL_INTERVAL_MS } from "./domain/appConfig";
 import "./App.css";
+import "./components/MonthlyBilling.css";
 
 type View = "dashboard" | "tasks" | "professions" | "reports";
 
@@ -91,6 +95,7 @@ function App() {
   const [lastUpdateAt] = useState(() => recordVersionLaunch()?.updatedAt || null);
   const [currentDate, setCurrentDate] = useState(new Date());
   const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
+  const [billingEntry, setBillingEntry] = useState<{client: {id: number; name: string}; action: BillingAction} | null>(null);
   const [activeView, setActiveView] = useState<View>("dashboard");
   const [compactLayout, setCompactLayout] = useState(
     () => window.matchMedia("(max-width: 1250px)").matches
@@ -147,6 +152,7 @@ function App() {
 
   const {
     clients,
+    filteredClients,
     loading: clientsLoading,
     searchQuery,
     setSearchQuery,
@@ -167,6 +173,8 @@ function App() {
   } = useProfessions(db);
   const {
     statuses,
+    loading: statusLoading,
+    error: statusError,
     markCompleted,
     markPending,
     saveFinance,
@@ -221,28 +229,13 @@ function App() {
     };
   }, []);
 
-  // Reminders can point at the current or an adjacent month, so the completed
-  // lookup covers the deadline months of every active assignment rather than the
-  // month on screen alone.
-  const reminderMonths = useMemo(() => {
-    const now = new Date();
-    const months = new Set<number>([now.getMonth() + 1]);
-    for (const a of assignments) {
-      if (!a.isActive) continue;
-      const d = currentDeadline(a, now);
-      if (d) {
-        const m = Number(/^\d{4}-(\d{2})/.exec(d.dueOn)?.[1] ?? 0);
-        if (m >= 1 && m <= 12) months.add(m);
-      }
-    }
-    return [...months];
-  }, [assignments]);
-
-  const { keys: completedKeys, refresh: refreshCompletedKeys } = useCompletedKeys(
-    db,
-    new Date().getFullYear(),
-    reminderMonths
-  );
+  const [today, setToday] = useState(() => new Date());
+  useEffect(() => {
+    const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    const timer = window.setTimeout(() => setToday(new Date()), Math.max(0, midnight.getTime() - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [today]);
+  const { keys: completedKeys, refresh: refreshCompletedKeys } = useCompletedKeys(db, today.getFullYear());
 
   const reports = useReports(db, year, month, activeView === "reports");
 
@@ -263,13 +256,21 @@ function App() {
   }
 
   const exporter = useExportReport();
+  const reportClient = reports.clientId === null ? "Όλοι οι πελάτες" :
+    clients.find(client => client.id === reports.clientId)?.name ?? "Επιλεγμένος πελάτης";
+  const reportScope = activeView === "reports" ? {
+    hasRows: !reports.loading && !reports.error && reports.groups.length > 0,
+    label: [REPORT_BASIS_LABELS[reports.basis], reportRangeLabel(reports.range), reportClient].join(" · "),
+  } : undefined;
 
   // Exports the rows the user is actually looking at, with the active filters
   // noted in the file so the numbers are traceable later.
   const handleExportCsv = async () => {
-    await toasts.run(
-      async () => {
-        const path = await exporter.exportCsv({
+    try {
+      if (reportScope && !reportScope.hasRows) return;
+      const csv = reportScope
+        ? buildFinancialCsv(reports.groups, reports.basis, reports.range, reportClient, reports.invoicedUnpaid)
+        : buildCsvReport({
           year,
           month,
           statuses: filters.filtered,
@@ -278,20 +279,22 @@ function App() {
             ? `ναι (${filters.filtered.length} από ${filters.totalCount})`
             : undefined,
         });
-        // A dismissed save dialog is a choice, not a failure.
-        if (path === null) toasts.info("Η αποθήκευση ακυρώθηκε.");
-      },
-      { success: "Η αναφορά αποθηκεύτηκε.", failure: "Αποτυχία εξαγωγής αναφοράς" }
-    );
+      const path = await exporter.exportCsv(csv);
+      if (path === null) toasts.info("Η αποθήκευση ακυρώθηκε.");
+      else toasts.success("Η αναφορά αποθηκεύτηκε.");
+    } catch (reason) {
+      toasts.error(`Αποτυχία εξαγωγής αναφοράς: ${reason instanceof Error ? reason.message : String(reason)}`);
+    }
   };
 
   // Mirror the in-app reminder list into Windows notifications. The key
   // includes the due date so a new period notifies again, and completed work is
   // left out so a finished task does not keep popping up a Windows toast.
   useEffect(() => {
-    const due = getReminderCandidates(assignments, completedKeys, new Date());
+    if (!completedKeys) return;
+    const due = getReminderCandidates(assignments, completedKeys, today);
     void desktop.notify(due, (item) => item.key, (item) => item.body);
-  }, [assignments, desktop, completedKeys]);
+  }, [assignments, desktop, completedKeys, today]);
 
   const selectedClient = clients.find((c) => c.id === selectedClientId) || null;
 
@@ -320,13 +323,8 @@ function App() {
   };
 
   const handleClientSaved = async (id: number, data: Parameters<typeof updateClient>[1]) => {
-    await toasts.run(
-      async () => {
-        await updateClient(id, data);
-        handleRefresh();
-      },
-      { success: "Ο πελάτης αποθηκεύτηκε.", failure: "Αποτυχία αποθήκευσης πελάτη" }
-    );
+    await updateClient(id, data);
+    toasts.success("Ο πελάτης αποθηκεύτηκε.");
   };
 
   const handleClientDeleted = async (id: number) => {
@@ -557,8 +555,9 @@ function App() {
       collapsibleProgress={compactLayout}
     />
   );
-  const remindersPanel = (
+  const remindersPanel = completedKeys && (
     <Reminders
+      today={today}
       assignments={assignments}
       completedKeys={completedKeys}
       onFocusClient={focusClientInWorklist}
@@ -595,7 +594,7 @@ function App() {
             </div>
           </div>
 
-          <div className="sidebar-section-label">Workspace</div>
+          <div className="sidebar-section-label">Χώρος εργασίας</div>
           <nav id="workspace-navigation" className="app-nav" aria-label="Κύριες λειτουργίες">
             <button
               className={activeView === "dashboard" ? "active" : ""}
@@ -653,6 +652,7 @@ function App() {
           <header className="app-header">
             <div className="header-menus">
               <FileMenu
+                reportScope={reportScope}
                 summary={filters.summary}
                 filters={filters.filters}
                 clientOptions={clientOptions}
@@ -704,7 +704,7 @@ function App() {
 
                 {!clientsCollapsed && (
                   <ClientList
-                    clients={clients}
+                    clients={filteredClients}
                     selectedClientId={selectedClientId}
                     onSelectClient={handleSelectClient}
                     onSearchChange={setSearchQuery}
@@ -719,7 +719,9 @@ function App() {
               {/* Compact windows put folded reference panels below the worklist
                   title; wider windows keep the existing reference column. */}
               <div className="dashboard-center">
-                <MonthlyWorklist
+                {statusError ? <p role="alert">{statusError} <button onClick={() => void refreshStatus().catch(() => {})}>Επανάληψη</button></p>
+                  : statusLoading && !statuses.length ? <p role="status">Φόρτωση εργασιών…</p> : <MonthlyWorklist
+                  key={year + "-" + month}
                   statuses={filters.filtered}
                   totalCount={filters.totalCount}
                   filters={filters.filters}
@@ -740,13 +742,14 @@ function App() {
                   onOpenClient={handleOpenClient}
                   highlightClientId={highlightClientId}
                   onSaveFinance={handleSaveFinance}
+                  onBilling={(id, name, action) => setBillingEntry({client: {id, name}, action})}
                   overview={compactLayout ? (
                     <div className="worklist-overview">
                       {summaryPanel}
                       {remindersPanel}
                     </div>
                   ) : undefined}
-                />
+                />}
               </div>
               {!compactLayout && (
                 <div className="dashboard-aside">
@@ -782,6 +785,8 @@ function App() {
 
         {activeView === "reports" && (
           <ReportsView
+            selectedClientId={reports.clientId} onClientChange={reports.setClientId}
+            amountSort={reports.amountSort} cycleAmountSort={reports.cycleAmountSort}
             error={reports.error}
             onRetry={reports.refresh}
             clients={clients}
@@ -804,6 +809,14 @@ function App() {
           </main>
         </div>
       </div>
+
+      {billingEntry && db && <MonthlyBillingDialog key={billingEntry.client.id + "-" + billingEntry.action + "-" + year + "-" + month}
+        {...billingEntry} db={db} year={year} month={month} close={() => setBillingEntry(null)} saved={() => {
+          toasts.success(billingEntry.action === "invoice" ? "Καταχωρίστηκε το τιμολόγιο." : "Καταχωρίστηκε η είσπραξη.");
+          setBillingEntry(null);
+          reports.refresh();
+          void refreshStatus().catch(() => toasts.error("Η καταχώριση αποθηκεύτηκε, αλλά η λίστα δεν ανανεώθηκε."));
+        }} />}
 
       {/* Client detail lives in its own overlay so it never squeezes the
           dashboard columns. */}

@@ -12,6 +12,7 @@ import {
 export interface ReminderAssignment extends ClientTaskAssignment {
   clientName: string;
   taskName: string;
+  taskIsActive?: boolean;
 }
 
 export interface ReminderCandidate<T extends ReminderAssignment = ReminderAssignment> {
@@ -39,16 +40,15 @@ export function getReminderCandidates<T extends ReminderAssignment>(
 ): ReminderCandidate<T>[] {
   return assignments.flatMap((assignment) => {
     if (!assignment.isActive) return [];
+    if (assignment.taskIsActive === false) return [];
 
     const current = currentDeadline(assignment, today);
     const currentMonth = current ? deadlineMonth(current.dueOn) : 0;
     const currentCompleted = current
       ? completedKeys.has(completedKey(assignment, current.year, currentMonth))
       : false;
-    const deadline = !current || currentCompleted
-      ? nextDeadline(assignment, today)
-      : current;
-    if (!deadline) return [];
+    const deadline = current && !currentCompleted ? current : nextDeadline(assignment, today);
+    if (!deadline || (assignment.endDate && deadline.dueOn > assignment.endDate)) return [];
 
     const state = reminderState(deadline, today, assignment.reminderDays);
     if (state !== "overdue" && state !== "due_soon") return [];

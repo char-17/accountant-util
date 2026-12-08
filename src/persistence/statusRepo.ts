@@ -1,3 +1,5 @@
+import type { ReportInput } from "../domain/report";
+import { getFinancialReport } from "./billingRepo";
 import type Database from "@tauri-apps/plugin-sql";
 import type { ClientTaskAssignment, FinancialCorrection, ReportBasis, MonthlyStatusWithDetails, MonthlySummary } from "../domain/types";
 import { applyFinancialChange, financialValues, type FinancialChange } from "../domain/taskFinance";
@@ -15,6 +17,7 @@ const STATUS_QUERY = `
     m.status,
     m.completed_at AS completedAt,
     m.note,
+    (SELECT i.reference FROM billing_lines l JOIN billing_invoices i ON i.id=l.invoice_id WHERE l.status_id=m.id) AS billingReference,
     m.amount,
     (m.is_paid = 1)      AS isPaid,
     m.paid_at            AS paidAt,
@@ -57,6 +60,7 @@ const WORKLIST_QUERY = `
     COALESCE(m.status, 'pending') AS status,
     m.completed_at   AS completedAt,
     m.note,
+    (SELECT i.reference FROM billing_lines l JOIN billing_invoices i ON i.id=l.invoice_id WHERE l.status_id=m.id) AS billingReference,
     m.amount,
     m.corrections_json AS correctionsJson,
     (COALESCE(m.is_paid, 0) = 1) AS isPaid,
@@ -132,29 +136,53 @@ export async function getStatusInRange(
   toMonth: number,
   basis: ReportBasis = "work",
   invoicedUnpaid = false
-): Promise<MonthlyStatusWithDetails[]> {
-  const conditions = {
-    work: "m.year = $1 AND m.month BETWEEN $2 AND $3",
-    payments: "m.is_paid = 1 AND substr(m.paid_at, 1, 10) BETWEEN $1 AND $2",
-    invoices: "m.is_invoiced = 1 AND substr(m.invoiced_at, 1, 10) BETWEEN $1 AND $2",
-  };
-  const params = basis === "work" ? [year, fromMonth, toMonth] :
-    [monthBounds(year, fromMonth).firstDay, monthBounds(year, toMonth).lastDay];
-  const outstanding = basis === "work" && invoicedUnpaid ? " AND m.is_invoiced=1 AND m.is_paid=0" : "";
-  return db.select<MonthlyStatusWithDetails[]>(
-    `${STATUS_QUERY}
-     WHERE ${conditions[basis]}${outstanding}
-     ORDER BY c.name,
-       CASE periodicity
-         WHEN 'monthly' THEN 1
-         WHEN 'quarterly' THEN 2
-         WHEN 'semiannual' THEN 3
-         WHEN 'yearly' THEN 4
-         ELSE 5
-       END,
-       t.name, m.month`,
-    params
-  );
+): Promise<ReportInput[]> {
+  const end = monthBounds(year, toMonth).lastDay;
+  if (basis !== "work") {
+    return getFinancialReport(db, basis, monthBounds(year, fromMonth).firstDay, end);
+  }
+  return db.select<ReportInput[]>(`WITH RECURSIVE stored AS (
+      ${STATUS_QUERY} WHERE m.year = $1 AND m.month BETWEEN $2 AND $3
+    ), months(month) AS (
+      SELECT $2 UNION ALL SELECT month+1 FROM months WHERE month<$3
+    ), work AS (
+      SELECT id, clientId, clientName, taskName, taskColor, year, month, periodicity,
+        amount, billingReference, isInvoiced, invoicedAt, isPaid, paidAt FROM stored
+      UNION ALL
+      SELECT printf('scheduled-%d-%d-%d', a.id, $1, m.month), c.id, c.name, t.name, t.color,
+        $1, m.month, a.periodicity, NULL, NULL, 0, NULL, 0, NULL
+      FROM months m CROSS JOIN client_task_assignments a
+      JOIN clients c ON c.id=a.client_id JOIN task_types t ON t.id=a.task_type_id
+      WHERE a.is_active=1 AND t.is_active=1
+        AND a.start_date<=date(printf('%04d-%02d-01',$1,m.month),'+1 month','-1 day')
+        AND (a.end_date IS NULL OR a.end_date>=printf('%04d-%02d-01',$1,m.month))
+        AND ${dueInMonthSql("m.month")}
+        AND NOT EXISTS (SELECT 1 FROM monthly_task_status s WHERE s.client_id=a.client_id
+          AND s.task_type_id=a.task_type_id AND s.year=$1 AND s.month=m.month)
+    ), fee_breakdown AS (
+      SELECT l.invoice_id, sum(l.cents) AS cents, count(s.amount)=count(*) AS complete
+      FROM billing_lines l LEFT JOIN monthly_task_status s ON s.id=l.status_id
+      GROUP BY l.invoice_id
+    ), period_invoices AS (
+      SELECT i.id,i.total/100.0 AS total,i.issued,
+        CASE WHEN f.cents>i.total OR (f.complete AND f.cents<>i.total) THEN f.cents/100.0 END AS unmatchedFees,
+        coalesce((SELECT sum(r.cents) FROM billing_receipts r
+          WHERE r.invoice_id=i.id AND (r.paid<=$4 OR (r.paid IS NULL AND $4>=date('now','localtime')))),0)/100.0 AS paid
+      FROM billing_invoices i JOIN fee_breakdown f ON f.invoice_id=i.id
+    )
+    SELECT w.id, w.clientId, w.clientName, w.taskName, w.taskColor, w.year, w.month,
+      w.amount, w.billingReference, w.isInvoiced, w.invoicedAt,
+      CASE WHEN $5=1 THEN 0 ELSE w.isPaid END AS isPaid,
+      CASE WHEN $5=0 THEN w.paidAt END AS paidAt,
+      l.invoice_id AS invoiceId, i.total AS documentTotal, i.paid AS documentPaid,
+      CASE WHEN i.issued<=$4 THEN i.total ELSE 0 END AS documentInvoiced, i.unmatchedFees
+    FROM work w LEFT JOIN billing_lines l ON l.status_id=w.id LEFT JOIN period_invoices i ON i.id=l.invoice_id
+    WHERE $5=0 OR (l.invoice_id IS NULL AND w.isInvoiced=1 AND substr(w.invoicedAt,1,10)<=$4
+          AND (w.isPaid=0 OR substr(w.paidAt,1,10)>$4))
+       OR (l.invoice_id IS NOT NULL AND i.issued<=$4 AND i.total>i.paid)
+    ORDER BY w.clientName, CASE w.periodicity WHEN 'monthly' THEN 1 WHEN 'quarterly' THEN 2
+      WHEN 'semiannual' THEN 3 WHEN 'yearly' THEN 4 ELSE 5 END, w.taskName,w.month`,
+    [year, fromMonth, toMonth, end, Number(invoicedUnpaid)]);
 }
 
 export async function getMonthlyStatusForClient(
@@ -250,7 +278,8 @@ export async function saveTaskFinance(
        corrections_json=CASE WHEN $12 IS NULL THEN corrections_json
          ELSE json_insert(corrections_json, '$[#]', json($12)) END,
        updated_at=datetime('now')
-     WHERE amount IS $13 AND is_paid=$14 AND paid_at IS $15 AND is_invoiced=$16 AND invoiced_at IS $17`,
+     WHERE NOT EXISTS (SELECT 1 FROM billing_lines WHERE status_id=monthly_task_status.id)
+       AND amount IS $13 AND is_paid=$14 AND paid_at IS $15 AND is_invoiced=$16 AND invoiced_at IS $17`,
     [item.clientId, item.taskTypeId, item.year, item.month, after.amount, Number(after.isPaid),
      after.paidAt, Number(after.isInvoiced), after.invoicedAt, Number(complete), item.id, correction,
      before.amount, Number(before.isPaid), before.paidAt, Number(before.isInvoiced), before.invoicedAt]
@@ -301,6 +330,13 @@ export async function getClientsWithoutStatus(
  * browsing back from October to September would show a month of tasks for an
  * assignment that only starts on the 6th.
  */
+function dueInMonthSql(month: "$2" | "m.month"): string {
+  return `(a.periodicity = 'monthly'
+    OR (a.periodicity = 'quarterly' AND ((${month} - 1) % 3) = 0)
+    OR (a.periodicity = 'semiannual' AND ((${month} - 1) % 6) = 0)
+    OR (a.periodicity = 'yearly' AND ${month} = 1))`;
+}
+
 export async function seedMonthFromAssignments(
   db: Database,
   year: number,
@@ -318,12 +354,7 @@ export async function seedMonthFromAssignments(
        AND t.is_active = 1
        AND a.start_date <= $4
        AND (a.end_date IS NULL OR a.end_date >= $3)
-       AND (
-         a.periodicity = 'monthly'
-         OR (a.periodicity = 'quarterly' AND (($2 - 1) % 3) = 0)
-         OR (a.periodicity = 'semiannual' AND (($2 - 1) % 6) = 0)
-         OR (a.periodicity = 'yearly' AND $2 = 1)
-       )
+       AND ${dueInMonthSql("$2")}
        AND NOT EXISTS (
          SELECT 1 FROM monthly_task_status m
          WHERE m.client_id = a.client_id
@@ -344,19 +375,13 @@ export async function seedMonthFromAssignments(
  */
 export async function getCompletedKeys(
   db: Database,
-  year: number,
-  months: number[]
+  year: number
 ): Promise<Set<string>> {
-  if (months.length === 0) return new Set();
-
-  // Placeholders are generated from the array length, never from its contents,
-  // so the values still travel as bind parameters.
-  const placeholders = months.map((_, i) => `$${i + 2}`).join(", ");
   const rows = await db.select<Array<{ clientId: number; taskTypeId: number; year: number; month: number }>>(
     `SELECT client_id AS clientId, task_type_id AS taskTypeId, year, month
      FROM monthly_task_status
-     WHERE year = $1 AND status = 'completed' AND month IN (${placeholders})`,
-    [year, ...months]
+     WHERE year BETWEEN $1 AND $2 AND status = 'completed'`,
+    [year - 1, year + 1]
   );
 
   return new Set(rows.map((r) => `${r.clientId}:${r.taskTypeId}:${r.year}:${r.month}`));

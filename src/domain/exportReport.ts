@@ -7,7 +7,9 @@ import { displayDate, greekDateOptions } from "./dates";
  * survive the round trip into Excel.
  */
 
-import type { MonthlyStatusWithDetails, MonthlySummary } from "./types";
+import type { MonthlyStatusWithDetails, MonthlySummary, ReportBasis, ReportClientGroup, ReportRange } from "./types";
+import { REPORT_BASIS_LABELS, reportRangeLabel, reportSummary, reportTotals } from "./report";
+import { formatAmount } from "./money";
 
 const MONTHS = [
   "Ιανουάριος", "Φεβρουάριος", "Μάρτιος", "Απρίλιος", "Μάιος", "Ιούνιος",
@@ -117,6 +119,39 @@ export function buildCsvReport({ year, month, statuses, summary, filterDescripti
 
   // Trailing newline so the last line is a complete row for other readers.
   return `${lines.join("\r\n")  }\r\n`;
+}
+
+export function buildFinancialCsv(groups: ReportClientGroup[], basis: ReportBasis,
+  range: ReportRange, client: string, invoicedUnpaid: boolean): string {
+  const work = basis === "work";
+  const lines = [
+    csvRow(["Αναφορά", REPORT_BASIS_LABELS[basis]]),
+    csvRow(["Περίοδος", reportRangeLabel(range)]),
+    csvRow(["Πελάτης", client]),
+  ];
+  if (work && invoicedUnpaid) lines.push(csvRow(["Φίλτρο", "Τιμολογημένα προς είσπραξη"]));
+  for (const [label, value] of reportSummary(groups, basis)) lines.push(csvRow([label, formatAmount(value)]));
+  const headers = ["Πελάτης", "Περιγραφή", "Μήνας", "Ποσό (€)"];
+  if (work) headers.push("Προς είσπραξη (€)");
+  if (work || basis === "payments") headers.push("Ημερομηνία είσπραξης");
+  if (basis !== "payments") headers.push("Ημερομηνία έκδοσης");
+  lines.push("", csvRow(headers));
+  for (const group of groups) {
+    for (const row of group.rows) {
+      const description = row.billingReference ? row.taskName + " · Τιμολόγιο " + row.billingReference : row.taskName;
+      const cells = [group.clientName, description, `${row.month}/${row.year}`, formatAmount(row.amount)];
+      if (work) cells.push(row.billingReference ? "Ανά τιμολόγιο" : formatAmount(row.isPaid ? 0 : row.amount));
+      if (work || basis === "payments") cells.push(work && row.billingReference ? "Στο τιμολόγιο" :
+        displayDate(row.paidAt, row.isPaid ? "Εισπράχθηκε · λείπει ημερομηνία" : ""));
+      if (basis !== "payments") cells.push(displayDate(row.invoicedAt, row.isInvoiced ? "Τιμολογήθηκε · λείπει ημερομηνία" : ""));
+      lines.push(csvRow(cells));
+    }
+    const subtotal = [group.clientName, "Σύνολο πελάτη", "", formatAmount(group.totalAmount)];
+    if (work) subtotal.push(formatAmount(reportTotals([group]).unpaid));
+    lines.push(csvRow(subtotal));
+    for (const warning of group.feeWarnings ?? []) lines.push(csvRow([group.clientName, warning]));
+  }
+  return lines.join("\r\n") + "\r\n";
 }
 
 /** Filename such as "report-2026-10-07.csv", safe on Windows. */

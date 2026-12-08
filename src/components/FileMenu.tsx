@@ -6,6 +6,7 @@ import { AboutDialog } from "./AboutDialog";
 import type { BackupArea } from "../persistence/backupArea";
 
 interface FileMenuProps {
+  reportScope?: { hasRows: boolean; label: string };
   summary: MonthlySummary;
   filters: WorklistFilters;
   /** Names the selected client/task for the export tooltip. */
@@ -50,6 +51,7 @@ function describeScope(
  * about moving around inside the app.
  */
 export function FileMenu({
+  reportScope,
   summary,
   filters,
   clientOptions = [],
@@ -66,7 +68,7 @@ export function FileMenu({
 }: FileMenuProps) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const scope = describeScope(filters, clientOptions, taskOptions);
-  const nothingToExport = summary.totalTasks === 0;
+  const nothingToExport = reportScope ? !reportScope.hasRows : summary.totalTasks === 0;
   const disabled = busy !== null;
 
   return (
@@ -85,7 +87,7 @@ export function FileMenu({
             role="menuitem"
             disabled={exporting || nothingToExport}
             title={
-              nothingToExport
+              reportScope ? reportScope.label : nothingToExport
                 ? "Δεν υπάρχουν εργασίες για εξαγωγή"
                 : scope
                   ? `Εξαγωγή ${summary.totalTasks} εργασιών · φίλτρα: ${scope}`

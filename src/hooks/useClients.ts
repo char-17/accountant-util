@@ -69,7 +69,8 @@ export function useClients(db: Database | null) {
   };
 
   return {
-    clients,
+    clients: allClients,
+    filteredClients: clients,
     loading,
     searchQuery,
     setSearchQuery,

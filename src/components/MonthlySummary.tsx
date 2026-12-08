@@ -56,26 +56,7 @@ export function MonthlySummary({
     );
   }
 
-  const completionRate = summary.totalTasks > 0
-    ? Math.round((summary.completedTasks / summary.totalTasks) * 100)
-    : 0;
-  const hidden = isFiltered ? (totalTasks ?? summary.totalTasks) - summary.totalTasks : 0;
-
-  const totals = (
-    <div className="monthly-summary">
-      <div className="summary-stats">
-        <div className="stat"><span className="stat-value">{summary.totalClients}</span><span className="stat-label">Πελάτες</span></div>
-        <div className="stat"><span className="stat-value pending">{summary.pendingTasks}</span><span className="stat-label">Εκκρεμείς</span></div>
-        <div className="stat"><span className="stat-value">{summary.totalTasks}</span><span className="stat-label">{isFiltered ? "Εργασίες (φίλτρο)" : "Εργασίες"}</span></div>
-        <div className="stat"><span className="stat-value completed">{summary.completedTasks}</span><span className="stat-label">Ολοκληρωμένες</span></div>
-      </div>
-      <div className="progress-bar">
-        <div className="progress-fill" style={{ width: `${completionRate}%` }} />
-        <span className="progress-text">{completionRate}%</span>
-      </div>
-      {hidden > 0 && <p className="summary-filtered-note">{hidden} εργασίες αποκρύπτονται από τα φίλτρα.</p>}
-    </div>
-  );
+  const totals = <MonthlyTotals summary={summary} isFiltered={isFiltered} totalTasks={totalTasks} />;
 
   if (collapsible) {
     return (
@@ -131,7 +112,7 @@ function MonthlyTotals({
         <div className="progress-fill" style={{ width: `${completionRate}%` }} />
         <span className="progress-text">{completionRate}%</span>
       </div>
-      {hidden > 0 && <p className="summary-filtered-note">{hidden} εργασίες αποκρύπτονται από τα φίλτρα.</p>}
+      {hidden > 0 && <p className="summary-filtered-note">{hidden} {hidden === 1 ? "εργασία αποκρύπτεται" : "εργασίες αποκρύπτονται"} από τα φίλτρα.</p>}
     </div>
   );
 }

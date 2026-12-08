@@ -23,6 +23,7 @@ function fixture() {
   for (const [, sql] of statements.matchAll(/^\s*"(.+)",/gm)) {
     try { db.exec(sql); } catch (e) { if (!e.message.includes('duplicate column name')) throw e; }
   }
+  for (const file of ['billing_tables.sql','billing.sql']) db.exec(fs.readFileSync(path.join(__dirname, '../../src-tauri/src', file), 'utf8'));
   clients.forEach((name, i) => db.prepare('INSERT INTO clients(id,name) VALUES(?,?)').run(i + 1, name));
   tasks.forEach((name, i) => db.prepare('INSERT INTO task_types(id,name) VALUES(?,?)').run(i + 1, name));
   const assignments = [
@@ -72,6 +73,165 @@ async function scenario(label, action) {
     failures.push(label);
     console.log('FAIL', label, e.message.split('\n').slice(0,18).join('\n'));
   }
+}
+
+async function verifyMonthlyBilling(page, db) {
+  const name = 'Δοκιμή τιμολόγησης';
+  db.prepare('INSERT INTO clients(id,name) VALUES(90,?)').run(name);
+  for (const task of [1,2,3,4]) {
+    db.prepare("INSERT INTO client_task_assignments(client_id,task_type_id,start_date) VALUES(90,?,'2024-11-01')").run(task);
+    db.prepare("INSERT INTO monthly_task_status(client_id,task_type_id,year,month,status) VALUES(90,?,2024,11,?)")
+      .run(task, task === 4 ? 'pending' : 'completed');
+  }
+  await page.clock.setFixedTime(new Date('2024-11-30T12:00:00+02:00'));
+  await page.reload();
+  const button = (where, label) => where.getByRole('button', {name:label,exact:true});
+  const group = page.locator('.worklist-client').filter({has:page.getByRole('button',{name:new RegExp(name)})});
+  const dialog = page.getByRole('dialog');
+  await button(group,'Τιμολόγηση μήνα').click();
+  await dialog.getByLabel('Συνολική αμοιβή (€)').waitFor();
+  assert.equal(await dialog.getByRole('checkbox').count(),3);
+  assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),3);
+  await button(dialog,'Αποεπιλογή όλων').click();
+  assert.ok(await button(dialog,'Καταχώριση').isDisabled());
+  await dialog.getByRole('checkbox').first().check();
+  await button(dialog,'Επιλογή όλων').click();
+  assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),3);
+  await dialog.getByLabel('Συνολική αμοιβή (€)').fill('300');
+  await dialog.getByLabel('Σειρά και αριθμός παραστατικού').fill('ΤΠΥ-300');
+  await dialog.getByLabel('Είσπραξη τώρα (€)').fill('100');
+  await button(dialog,'Καταχώριση').click();
+  await dialog.waitFor({state:'hidden'}).catch(async error => {
+    throw Error(error.message + ' · ' + await dialog.innerText());
+  });
+  assert.equal(db.prepare('SELECT count(*) n FROM billing_lines').get().n,3);
+  assert.equal(db.prepare('SELECT count(amount) n FROM monthly_task_status WHERE client_id=90').get().n,0);
+  await page.locator('.month-display').click();
+  await page.locator('.month-option').nth(11).click();
+  async function payment(day, amount) {
+    await page.clock.setFixedTime(new Date(day+'T12:00:00+02:00'));
+    await button(group,'Νέα είσπραξη').click();
+    await dialog.getByLabel('Ποσό είσπραξης (€)').fill(amount);
+    await dialog.getByLabel('Τρόπος είσπραξης').selectOption('Μετρητά');
+    await button(dialog,'Καταχώριση').click();
+    await dialog.waitFor({state:'hidden'}).catch(async error => {
+      throw Error(error.message + ' · ' + await dialog.innerText());
+    });
+  }
+  await page.clock.setFixedTime(new Date('2024-12-10T12:00:00+02:00'));
+  await button(group,'Νέα είσπραξη').click();
+  await dialog.getByLabel('Ποσό είσπραξης (€)').fill('200,01');
+  await button(dialog,'Καταχώριση').click();
+  await dialog.getByRole('alert').waitFor();
+  assert.equal(db.prepare('SELECT count(*) n FROM billing_receipts').get().n,1);
+  await button(dialog,'Ακύρωση').click();
+  await payment('2024-12-10','80');
+  await payment('2025-01-10','120');
+  assert.equal(db.prepare('SELECT sum(cents) n FROM billing_receipts').get().n,30000);
+  assert.equal(db.prepare('SELECT count(*) n FROM monthly_task_status WHERE client_id=90 AND is_paid=1').get().n,3);
+  await button(group,'Νέα είσπραξη').click();
+  await dialog.getByText(/Δεν υπάρχουν ανοιχτά τιμολόγια/).waitFor();
+  await button(dialog,'Κλείσιμο').click();
+  await button(page,'Αναφορές').click();
+  await page.getByRole('button',{name:/Φίλτρο αναφορών ανά πελάτη:/}).click();
+  await page.getByRole('option',{name,exact:true}).click();
+  async function expectTotal(view, month, expected) {
+    await page.locator('.month-display').click();
+    await page.locator('.month-option').nth(month-1).click();
+    await button(page,view).click();
+    await page.locator('.reports-totals dd').filter({hasText:expected}).first().waitFor();
+  }
+  await expectTotal('Υπόλοιπα',11,'200,00 €');
+  await expectTotal('Υπόλοιπα',12,'120,00 €');
+  await expectTotal('Εισπράξεις',12,'80,00 €');
+  await expectTotal('Τιμολόγια',11,'300,00 €');
+  console.log('PASS bulk selection, optional service fees, atomic initial payment, installments, balances at both cutoffs.');
+}
+
+async function verifyRegressions({page, db, button, table, clientFilter, chooseMonth}) {
+  const name = 'Δοκιμή αμοιβών';
+  const open = async label => {
+    await clientFilter.click();
+    await page.getByRole('option', {name:label, exact:true}).click();
+  };
+  db.exec(`
+    INSERT INTO clients(id,name,tax_id,notes) VALUES(90,'Δοκιμή αμοιβών','094259216','Σημείωση');
+    INSERT INTO client_task_assignments(client_id,task_type_id,start_date,end_date) VALUES
+      (90,1,'2024-01-01','2024-01-31'), (90,2,'2024-01-01','2024-01-31');
+    INSERT INTO monthly_task_status(client_id,task_type_id,year,month,status,amount) VALUES
+      (90,1,2024,1,'completed',70), (90,2,2024,1,'completed',50);
+    INSERT INTO clients(id,name) VALUES(91,'Μηνιαία ανάθεση');
+    INSERT INTO client_task_assignments(client_id,task_type_id,start_date,end_date)
+      VALUES(91,1,'2024-01-01','2024-12-31');
+  `);
+  await page.reload();
+  await button('Πελάτες').click();
+  const roster = page.locator('.dashboard-left');
+  await roster.getByRole('button',{name,exact:true}).press('Enter');
+  const card = page.getByRole('dialog',{name:'Καρτέλα πελάτη '+name});
+  await card.getByLabel('ΑΦΜ',{exact:true}).fill('');
+  await card.getByLabel('Σημειώσεις').fill('');
+  const save = card.getByRole('button',{name:'Αποθήκευση αλλαγών'});
+  await save.click();
+  await card.getByText('Οι αλλαγές αποθηκεύτηκαν.').waitFor();
+  assert.deepEqual(db.prepare('SELECT tax_id,notes FROM clients WHERE id=90').get(),{tax_id:null,notes:null});
+  await card.locator('input').first().fill('Βήτα');
+  await save.click();
+  await card.getByRole('alert').waitFor();
+  assert.equal(await card.locator('.success-banner').count(),0);
+  assert.equal(db.prepare('SELECT name FROM clients WHERE id=90').get().name,name);
+  await page.reload();
+  await button('Πελάτες').click();
+  await roster.getByRole('searchbox').fill('Άλφα');
+  await button('Αναφορές').click();
+  await button('Ετήσια').click();
+  await open('Μηνιαία ανάθεση');
+  assert.equal((await table())[0].rows.length,12);
+  assert.equal(db.prepare('SELECT count(*) n FROM monthly_task_status WHERE client_id=91').get().n,1);
+  console.log('PASS client edits, keyboard access, independent report filter and unvisited service months');
+
+  await button('Κεντρική').click();
+  await chooseMonth(1);
+  const group = page.locator('.worklist-client').filter({hasText:name});
+  await group.getByRole('button',{name:'Τιμολόγηση μήνα'}).click();
+  const invoice = page.getByRole('dialog');
+  await invoice.getByLabel('Συνολική αμοιβή (€)').fill('100');
+  await invoice.getByLabel('Σειρά και αριθμός παραστατικού').fill('Α-42');
+  await invoice.getByLabel('Ημερομηνία έκδοσης').fill('2024-02-20');
+  await invoice.getByLabel('Είσπραξη τώρα (€)').fill('20');
+  await invoice.getByRole('button',{name:'Καταχώριση'}).click();
+  await invoice.getByRole('alert').waitFor();
+  assert.equal(db.prepare('SELECT count(*) n FROM billing_invoices').get().n,0);
+  await invoice.getByText('Αναλυτικές αμοιβές (προαιρετικά)').click();
+  await invoice.getByLabel('Αμοιβή για ΦΠΑ').fill('30');
+  await invoice.getByRole('button',{name:'Καταχώριση'}).click();
+  await invoice.waitFor({state:'hidden'});
+  await button('Αναφορές').click();
+  await button('Μηνιαία').click();
+  await open(name);
+  assert.equal((await table())[0].total,'100,00 €');
+  assert.deepEqual(await page.locator('.reports-totals dd').allTextContents(),['100,00 €','0,00 €','0,00 €','100,00 €']);
+  await button('Ετήσια').click();
+  await button('Εισπράξεις').click();
+  assert.equal((await table())[0].total,'20,00 €');
+  await page.evaluate(() => {
+    const api = window.__TAURI_INTERNALS__ ?? {};
+    window.__TAURI_INTERNALS__ = {...api, invoke: async (cmd,payload,...rest) => {
+      if (cmd === 'plugin:dialog|save') return 'fixture.csv';
+      if (cmd === 'plugin:fs|write_text_file') {
+        window.fixtureCsv = new TextDecoder().decode(payload);
+        return;
+      }
+      return api.invoke?.(cmd,payload,...rest);
+    }};
+  });
+  await button('Αρχείο').click();
+  await page.getByRole('menuitem',{name:'Εξαγωγή CSV'}).click();
+  await page.waitForFunction(() => Boolean(window.fixtureCsv));
+  const csv = await page.evaluate(() => window.fixtureCsv);
+  for (const value of ['Εισπράξεις','Έτος 2024',name,'Α-42','20,00']) assert.ok(csv.includes(value));
+  assert.doesNotMatch(csv,/Άλφα|Βήτα|Γάμμα|Αναφορά εργασιών/);
+  console.log('PASS invoice validation, fees before issue date and client-scoped annual receipt CSV');
 }
 
 async function run(page) {
@@ -150,6 +310,10 @@ async function run(page) {
     const title = lo === hi ? names[lo-1] : lo === 1 && hi === 12 ? 'Έτος' : names[lo-1] + ' – ' + names[hi-1];
     assert.equal(await page.locator('.reports-range-label').innerText(), title + ' 2024');
   }
+  if (process.argv.includes('--billing')) return verifyMonthlyBilling(page,db);
+  if (process.argv.includes('--regressions')) {
+    return verifyRegressions({page, db, button, table, clientFilter, chooseMonth});
+  }
   await openReports();
   await scenario('payment and invoice views use event dates across service months and year boundaries', async () => {
     const basis = page.getByRole('group', {name: 'Είδος αναφοράς'});
@@ -172,10 +336,16 @@ async function run(page) {
     await unpaid.check();
     const groups = await table();
     assert.ok(groups.length > 0);
-    const filtered = rows.filter(row => row.invoiced && !row.paid);
+    const cutoff = '2024-12-31';
+    const filtered = rows.filter(row => row.invoicedAt && row.invoicedAt <= cutoff &&
+      (!row.paid || row.paidAt > cutoff));
     assert.equal(groups.flatMap(g => g.rows).length, filtered.length);
     assert.equal(await page.locator('.reports-totals dd').last().innerText(), euros(filtered.reduce((n,r)=>n+(r.cents ?? 0),0)));
     assert.ok(groups.every(group => group.total === group.unpaid));
+    const januaryPayment = rows.find(row => row.invoicedAt && row.paidAt > cutoff);
+    assert.ok(groups.find(group => group.name === clients[januaryPayment.client - 1]).rows.some(row =>
+      row[0] === tasks[januaryPayment.task - 1] && row[2] === euros(januaryPayment.cents) &&
+      row[3] === '—' && row[4] === date(januaryPayment.invoicedAt)));
     await unpaid.uncheck();
     await period('Μηνιαία');
   });

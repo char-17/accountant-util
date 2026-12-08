@@ -82,6 +82,12 @@ export function planAutoBackup(
 ): AutoBackupPlan {
   const today = scheduledAt(new Date(nowMs), hour);
 
+  const previousDay = new Date(nowMs);
+  previousDay.setDate(previousDay.getDate() - 1);
+  const yesterday = scheduledAt(previousDay, hour);
+  if (nowMs < today && lastBackupMs !== null && lastBackupMs < yesterday) {
+    return { dueNow: true, nextAt: today };
+  }
   if (nowMs < today) return { dueNow: false, nextAt: today };
 
   if (lastBackupMs === null || lastBackupMs < today) return { dueNow: true, nextAt: today };
