@@ -67,17 +67,18 @@ export async function updateTaskType(
 ): Promise<void> {
   const name = data.name?.trim();
   const color = data.color?.trim();
-  const description = data.description === undefined ? undefined : data.description.trim() || null;
+  const description = data.description?.trim() || null;
 
   await db.execute(
     `UPDATE task_types SET
        name = COALESCE($1, name),
        color = COALESCE($2, color),
-       description = COALESCE($3, description),
+       description = CASE WHEN $6 THEN $3 ELSE description END,
        is_active = COALESCE($4, is_active),
        updated_at = datetime('now')
      WHERE id = $5`,
-    [name || null, color || null, description ?? null, data.isActive === undefined ? null : data.isActive ? 1 : 0, id]
+    [name || null, color || null, description, data.isActive === undefined ? null : data.isActive ? 1 : 0,
+      id, Number(data.description !== undefined)]
   );
 }
 

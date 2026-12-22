@@ -34,12 +34,11 @@ export function useDatabase() {
         }
 
         const database = await Database.load(`sqlite:${DB_FILE_NAME}`);
-        // Defaults are data, not schema. They run after the transactional
-        // migration has committed and never overwrite user customisations.
+        // Only a never-used catalogue receives defaults.
         try {
           await seedDefaultProfessions(database);
-        } catch {
-          // A database with no default professions remains usable.
+        } catch (err) {
+          void logEvent("warn", `Δεν προστέθηκαν τα αρχικά επαγγέλματα: ${String(err)}`);
         }
         setDb(database);
       } catch (err) {

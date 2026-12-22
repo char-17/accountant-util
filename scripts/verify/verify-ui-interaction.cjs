@@ -540,7 +540,7 @@ console.log('\n11) creating a task through the catalogue form');
   let created = null;
   const view = mount(
     React.createElement(ui.TaskCatalog, {
-      tasks: [], onCreate: async (d) => { created = d; },
+      tasks: [], onCreate: async (d) => { created = d; return true; },
       onUpdate: noop, onDelete: noop, suggestColor: async () => '#7B8D6E',
     })
   );
@@ -888,8 +888,8 @@ console.log('\n12h) the profession catalogue edits, deactivates and deletes');
     React.createElement(ui.ProfessionCatalog, {
       professions: PROFESSIONS,
       clientCounts: { 7: 3 },
-      onCreate: async (d) => { calls.push(['create', d]); },
-      onUpdate: async (id, d) => { calls.push(['update', id, d]); },
+      onCreate: async (d) => { calls.push(['create', d]); return true; },
+      onUpdate: async (id, d) => { calls.push(['update', id, d]); return true; },
       onDelete: async (id) => { calls.push(['delete', id]); },
       // The first palette colour nothing else has taken.
       suggestColor: async () => '#C4A882',

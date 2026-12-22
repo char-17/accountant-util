@@ -9,7 +9,7 @@ const DB_FILE_NAME: &str = "accountant.db";
 
 /// The bundle identifier used before the rename, so the old data is found.
 const LEGACY_DIRECTORY: &str = "com.ariston.tauri-app";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(serde::Serialize)]
 pub struct MigrationResult {
@@ -133,6 +133,7 @@ async fn migrate_database_file(path: &Path) -> Result<Option<String>, String> {
         tx.execute(include_str!("billing_tables.sql")).await.map_err(|err| err.to_string())?;
     }
     tx.execute(include_str!("billing.sql")).await.map_err(|err| err.to_string())?;
+    tx.execute(include_str!("professions.sql")).await.map_err(|err| err.to_string())?;
 
     tx.execute(sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")))
         .await
@@ -264,12 +265,13 @@ mod tests {
             let path = dir.join(DB_FILE_NAME);
             let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
             let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-            connection.execute("CREATE TABLE clients(id INTEGER PRIMARY KEY);
+            connection.execute("CREATE TABLE professions(id INTEGER PRIMARY KEY);
+                CREATE TABLE clients(id INTEGER PRIMARY KEY, profession_id INTEGER REFERENCES professions(id));
                 CREATE TABLE task_types(id INTEGER PRIMARY KEY,name TEXT);
                 CREATE TABLE monthly_task_status(id INTEGER PRIMARY KEY,client_id INTEGER,task_type_id INTEGER,
                     year INTEGER,month INTEGER,status TEXT,amount REAL,is_paid INTEGER,is_invoiced INTEGER,
                     paid_at TEXT,invoiced_at TEXT);
-                INSERT INTO clients VALUES(1);
+                INSERT INTO clients(id) VALUES(1);
                 INSERT INTO task_types VALUES(1,'Service');
                 INSERT INTO monthly_task_status VALUES(1,1,1,2024,1,'completed',120,0,1,NULL,'2024-02-01');
                 INSERT INTO monthly_task_status VALUES(2,1,1,2024,2,'completed',120,0,0,NULL,NULL);").await.unwrap();
@@ -316,7 +318,9 @@ mod tests {
             let path = dir.join(DB_FILE_NAME);
             let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path).create_if_missing(true);
             let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
-            connection.execute("CREATE TABLE monthly_task_status (amount REAL, is_paid INTEGER, paid_at TEXT, is_invoiced INTEGER, invoiced_at TEXT, status TEXT)").await.unwrap();
+            connection.execute("CREATE TABLE professions(id INTEGER PRIMARY KEY);
+                CREATE TABLE clients(id INTEGER PRIMARY KEY, profession_id INTEGER REFERENCES professions(id));
+                CREATE TABLE monthly_task_status (amount REAL, is_paid INTEGER, paid_at TEXT, is_invoiced INTEGER, invoiced_at TEXT, status TEXT)").await.unwrap();
             connection.execute("INSERT INTO monthly_task_status VALUES (95.5, 1, '2026-10-18', 1, '2026-09-29', 'pending')").await.unwrap();
             connection.execute("PRAGMA user_version=1").await.unwrap();
             connection.close().await.unwrap();

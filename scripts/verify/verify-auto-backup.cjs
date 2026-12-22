@@ -39,12 +39,13 @@ const { planAutoBackup, tomorrowAt, useBackup, useAutoBackup } = require(bundle)
 const at = (month, day, hour, minute = 0) => new Date(2026, month, day, hour, minute, 0, 0).getTime();
 const HOUR = 15;
 
-console.log('1) before 3 PM nothing is owed, even with an old backup present');
+console.log('1) before 3 PM only a missed earlier day is owed');
 {
   const plan = planAutoBackup(at(9, 23, 9), at(9, 22, 15), HOUR);
   checkEq('not due in the morning', plan.dueNow, false);
   const missed = planAutoBackup(at(9, 23, 8), at(9, 20, 15), HOUR);
   checkEq('missed days are made up on morning startup', missed.dueNow, true);
+  checkEq('catch-up targets the previous day', missed.nextAt, at(9, 22, 15));
   checkEq('waits for today\'s 3 PM', plan.nextAt, at(9, 23, 15));
 }
 
@@ -188,7 +189,8 @@ async function verifyLifecycle() {
       return 1;
     };
     window.clearTimeout = () => { timer = undefined; };
-    const area = { manualDir: '/fixture/manual', autoStaging: '/fixture/staging.db',
+    let hooks, release;
+    const area = { manualDir: '/fixture/manual',
       autoFinal: '/fixture/backup.db', lastAutoMs: last };
     window.__TAURI_INTERNALS__ = { async invoke(command, args) {
       switch (command) {
@@ -202,23 +204,31 @@ async function verifyLifecycle() {
           return;
         case 'prepare_backup_area':
           preparations.push(args.automatic);
-          if (args.automatic && stage === 'schedule') throw new Error('fixture-prepare-failure');
+          if (args.automatic && stage === 'schedule' && preparations.length === 1) throw new Error('fixture-prepare-failure');
           return area;
-        case 'promote_auto_backup':
+        case 'plugin:dialog|open':
+          return new Promise(resolve => { release = () => resolve(null); });
+        case 'write_database_backup':
+          if (args.dueAt === null) {
+            return new Promise(resolve => { release = () => resolve({status:'written',path:'manual.db',bytes:8192}); });
+          }
+          if (stage === 'busy' && preparations.length === 1) return {status:'busy'};
+          if (stage === 'current') return {status:'current'};
+          assert.equal(args.dueAt, now < at(9,23,15) ? at(9,22,15) : at(9,23,15));
+          commands.push('snapshot');
+          if (stage === 'snapshot') throw {stage, reason:'fixture-snapshot-failure'};
           commands.push('promote');
-          if (stage === 'promote') throw new Error('fixture-promote-failure');
-          return 8192;
+          if (stage === 'promote') throw {stage, reason:'fixture-promote-failure'};
+          area.lastAutoMs = now;
+          return {status:'written',path:area.autoFinal,bytes:8192};
         default: throw new Error(`Unexpected command ${command}`);
       }
     } };
-    const db = { async execute(sql) {
-      assert.match(sql, /VACUUM INTO.*staging\.db/);
-      commands.push('snapshot');
-      if (stage === 'snapshot') throw new Error('fixture-snapshot-failure');
-    } };
+    const db = {};
     const report = (message) => toasts.push(message);
     function Harness({ database }) {
-      const { autoBackup, onAreaReady } = useBackup(database);
+      hooks = useBackup(database);
+      const { autoBackup, onAreaReady } = hooks;
       useAutoBackup(database, autoBackup, report, onAreaReady);
       return null;
     }
@@ -232,8 +242,21 @@ async function verifyLifecycle() {
       const count = events.length;
       await render(db);
       assert.equal(events.length, count, 'ordinary rerender duplicated a scheduler event');
+      if (stage === 'manual' || stage === 'dialog') {
+        let pending;
+        await act(async () => { pending = stage === 'manual' ? hooks.backup() : hooks.restore(); });
+        assert.equal(hooks.busy, stage === 'manual' ? 'backup' : 'restore');
+        now = timer.at;
+        await act(() => timer.run());
+        assert.equal(timer.at, now + 60_000);
+        assert.deepEqual(commands, []);
+        assert.equal(events.at(-1).fields.event, 'deferred');
+        await act(async () => { release(); await pending; });
+        assert.equal(hooks.busy, null);
+      }
       if (fireTimer) {
-        assert.equal(timer.at, at(9, 23, 15));
+        assert.equal(timer.at, stage === 'schedule' ? now + 15 * 60_000 :
+          ['manual','dialog','busy'].includes(stage) ? now + 60_000 : at(9, 23, 15));
         now = timer.at;
         await act(() => timer.run());
       }
@@ -247,6 +270,20 @@ async function verifyLifecycle() {
     const morning = at(9, 23, 9);
     const afternoon = at(9, 23, 15);
     const tomorrow = at(9, 24, 15);
+    for (const stage of ['manual','dialog','busy']) {
+      const result = await scenario({ now: stage === 'busy' ? afternoon : morning, stage, fireTimer:true });
+      assert.deepEqual(result.commands, ['snapshot','promote']);
+      assert.equal(result.nextAt, tomorrow);
+      assert.deepEqual(result.toasts, []);
+    }
+    const current = await scenario({ now:afternoon, stage:'current' });
+    assert.deepEqual(current.commands, []);
+    assert.equal(current.nextAt, tomorrow);
+    const catchUp = await scenario({ now:morning, last:at(9,21,15), fireTimer:true });
+    assert.deepEqual(catchUp.commands, ['snapshot','promote','snapshot','promote']);
+    assert.equal(catchUp.nextAt, tomorrow);
+    assert.equal(Date.parse(catchUp.events[1].fields.due), at(9,22,15));
+    console.log('  PASS  catch-up keeps today’s backup and conflicts retry once the writer is free');
     const result = await scenario({ now: morning, fireTimer: true });
     const events = result.events.map(row => row.fields);
     assert.deepEqual(events.map(row => row.event), ['check', 'wait', 'check', 'start', 'success']);
@@ -286,12 +323,18 @@ async function verifyLifecycle() {
       assert.equal(failure.fields.operation, failed.events[0].fields.operation);
       assert.match(failure.message, /fixture-.*-failure/);
       assert.equal(failed.toasts.length, 1);
-      assert.equal(failed.nextAt, stage === 'schedule' ? undefined : tomorrow);
-      assert.equal(failure.fields.next, stage === 'schedule' ? 'none' : new Date(tomorrow).toISOString());
+      assert.equal(failed.nextAt, stage === 'schedule' ? afternoon + 15 * 60_000 : tomorrow);
+      assert.equal(failure.fields.next, new Date(failed.nextAt).toISOString());
       assert.deepEqual(failed.commands, commands);
       assert.deepEqual(failed.preparations, [true]);
       console.log(`  PASS  one failure record and one user message for ${stage}`);
     }
+    const recovered = await scenario({ now: afternoon, stage: 'schedule', fireTimer: true });
+    assert.deepEqual(recovered.preparations, [true, true]);
+    assert.deepEqual(recovered.commands, ['snapshot', 'promote']);
+    assert.deepEqual(recovered.events.map(row => row.fields.event), ['check', 'failure', 'check', 'start', 'success']);
+    assert.equal(recovered.nextAt, tomorrow);
+    assert.equal(recovered.toasts.length, 1);
   } finally {
     Date.now = clock;
     dom.window.close();

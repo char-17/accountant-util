@@ -112,6 +112,12 @@ for (const script of VERIFY) {
   run(script, 'node', [path.join(verifyDir, script)]);
 }
 
+for (const mode of [[], ['--billing'], ['--regressions']]) {
+  const script = 'verify-report-screen.cjs';
+  run([script, ...mode].join(' '), 'node', [path.join(verifyDir, script), ...mode]);
+}
+run('verify-restore-flow.cjs', 'node', [path.join(verifyDir, 'verify-restore-flow.cjs')]);
+
 const failed = results.filter((r) => !r.ok);
 
 console.log('\n' + '='.repeat(64));

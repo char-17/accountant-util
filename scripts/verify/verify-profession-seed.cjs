@@ -71,7 +71,8 @@ function adapter(raw) {
     },
     execute: async (sql, params = []) => {
       const q = adaptSql(sql, params);
-      return raw.prepare(q.sql).run(...q.params);
+      const result = raw.prepare(q.sql).run(...q.params);
+      return { rowsAffected: result.changes, lastInsertId: result.lastInsertRowid };
     },
   };
 }
@@ -138,10 +139,10 @@ function main() {
     // Renamed, recoloured and deactivated - the seed must not undo any of it.
     freshRaw.prepare("UPDATE professions SET name = 'ΜΑΟΥ', color = '#7B8D6E', is_active = 0 WHERE name = 'Εργολάβος'").run();
     const afterEdit = await repo.seedDefaultProfessions(fresh);
-    // The renamed row reads as missing, so the seed offers the original name
-    // again - the user chose a different name, and the catalogue is theirs.
-    check('the renamed one is offered back rather than reset', afterEdit === 1,
-      `- got ${afterEdit}`);
+    checkEq('the old name is not recreated', afterEdit, 0);
+    freshRaw.exec("DELETE FROM professions WHERE name='Ξενοδοχείο'");
+    checkEq('a deleted default stays deleted', await repo.seedDefaultProfessions(fresh), 0);
+    checkEq('the custom catalogue still contains six rows', freshRaw.prepare('SELECT count(*) n FROM professions').get().n, 6);
     // Looked up by name. The palette has only sixteen colours and seven
     // professions, so a colour is not unique across the table and querying by
     // it would return whichever row SQLite reached first.
@@ -150,12 +151,14 @@ function main() {
     checkEq('including the name', edited.name, 'ΜΑΟΥ');
     checkEq('including the colour', edited.color, '#7B8D6E');
     checkEq('including the deactivation', edited.is_active, 0);
+    freshRaw.exec('DELETE FROM professions');
+    checkEq('emptying the whole catalogue is permanent', await repo.seedDefaultProfessions(fresh), 0);
 
     console.log('\n5) an unaccented spelling is not treated as a new profession');
     const accentPath = path.join(process.env.TEMP, 'profession-seed-accent.db');
     try { fs.unlinkSync(accentPath); } catch {}
     const accentRaw = new Database(accentPath);
-    accentRaw.exec(`CREATE TABLE professions (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+    accentRaw.exec(`CREATE TABLE professions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
       description TEXT, color TEXT NOT NULL DEFAULT '#8B9DAD', is_active INTEGER NOT NULL DEFAULT 1)`);
     // "Εργολαβος" without the accent is the same word to a person; treating it
     // as different would leave two nearly identical rows in the picker.

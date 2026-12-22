@@ -10,15 +10,15 @@ interface TaskCatalogProps {
   tasks: TaskType[];
   /** What each task is attached to, so deleting can say what it would take. */
   usage?: Record<number, TaskUsage>;
-  onCreate: (data: Pick<TaskType, "name" | "color" | "description">) => Promise<void>;
-  onUpdate: (id: number, data: Partial<TaskType>) => Promise<void>;
+  onCreate: (data: Pick<TaskType, "name" | "color" | "description">) => Promise<boolean>;
+  onUpdate: (id: number, data: Partial<TaskType>) => Promise<boolean>;
   onDelete: (id: number) => Promise<void>;
   suggestColor: () => Promise<string>;
 }
 
 export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }: TaskCatalogProps) {
-  const [isAdding, setIsAdding] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const isAdding = editingId === "new";
   const [formData, setFormData] = useState({ name: "", color: "", description: "" });
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -56,13 +56,14 @@ export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }:
     }
     setSaving(true);
     try {
-      await onCreate({
+      const saved = await onCreate({
         name: formData.name,
         color: formData.color || MUTED_PALETTE[0],
         description: formData.description,
       });
+      if (!saved) return;
       setFormData({ name: "", color: "", description: "" });
-      setIsAdding(false);
+      setEditingId(null);
       setError("");
     } catch (err) {
       // Surface the reason instead of closing the form as if it had worked.
@@ -73,22 +74,34 @@ export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }:
   }
 
   function handleEdit(task: TaskType) {
+    setError("");
     setEditingId(task.id);
     setFormData({ name: task.name, color: task.color, description: task.description || "" });
   }
 
   async function handleSaveEdit() {
-    if (!editingId) return;
-    await onUpdate(editingId, formData);
-    setEditingId(null);
-    setFormData({ name: "", color: "", description: "" });
+    if (typeof editingId !== "number") return;
+    if (!formData.name.trim()) return setError("Το όνομα είναι υποχρεωτικό");
+    setSaving(true);
+    setError("");
+    try {
+      if (await onUpdate(editingId, formData)) setEditingId(null);
+    } catch (err) {
+      setError(toMessage(err));
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
     <div className="task-catalog task-catalog-page">
       <div className="task-catalog-header">
         <h2>Κατάλογος Εργασιών</h2>
-        <button className="btn-primary" onClick={() => setIsAdding(true)}>
+        <button className="btn-primary" disabled={saving || isAdding} onClick={() => {
+          setEditingId("new");
+          setFormData({ name: "", color: "", description: "" });
+          setError("");
+        }}>
           + Νέα Εργασία
         </button>
       </div>
@@ -126,7 +139,7 @@ export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }:
             <button className="btn-primary" onClick={handleAdd} disabled={saving}>
               {saving ? "Αποθήκευση..." : "Αποθήκευση"}
             </button>
-            <button className="btn-secondary" onClick={() => { setIsAdding(false); setError(""); }}>
+            <button className="btn-secondary" disabled={saving} onClick={() => setEditingId(null)}>
               Ακύρωση
             </button>
           </div>
@@ -166,9 +179,10 @@ export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }:
                     onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                     aria-label="Περιγραφή εργασίας"
                   />
+                  {error && <span className="error-message">{error}</span>}
                   <div className="form-actions">
-                    <button className="btn-small" onClick={handleSaveEdit}>Αποθήκευση</button>
-                    <button className="btn-small btn-secondary" onClick={() => setEditingId(null)}>
+                    <button className="btn-small" disabled={saving} onClick={handleSaveEdit}>Αποθήκευση</button>
+                    <button className="btn-small btn-secondary" disabled={saving} onClick={() => setEditingId(null)}>
                       Ακύρωση
                     </button>
                   </div>
@@ -185,7 +199,7 @@ export function TaskCatalog({ tasks, usage = {}, onCreate, onUpdate, onDelete }:
                     </div>
                   </div>
                   <div className="task-actions">
-                    <button className="btn-small" onClick={() => handleEdit(task)}>
+                    <button className="btn-small" disabled={saving} onClick={() => handleEdit(task)}>
                       Επεξεργασία
                     </button>
                     <button

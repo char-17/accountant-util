@@ -1,11 +1,13 @@
 import { useEffect } from "react";
 import type Database from "@tauri-apps/plugin-sql";
 import { AUTO_BACKUP_HOUR } from "../domain/appConfig";
-import { planAutoBackup, tomorrowAt } from "../domain/autoBackup";
-import { prepareBackupArea, type BackupArea } from "../persistence/backupArea";
+import { planAutoBackup, nextBackupAt } from "../domain/autoBackup";
+import { BackupFailure, prepareBackupArea, type BackupArea, type BackupWrite } from "../persistence/backupArea";
 import { toMessage } from "../utils/errors";
 import { logEvent } from "../utils/logging";
-import type { AutoBackupStage, RunAutoBackup } from "./useBackup";
+import type { RunAutoBackup } from "./useBackup";
+
+const PREPARE_RETRY_MS = 15 * 60 * 1000;
 
 /**
  * Runs the automatic backup at 3 PM, or as soon as the program is next opened
@@ -25,11 +27,10 @@ import type { AutoBackupStage, RunAutoBackup } from "./useBackup";
  * nobody reports leaves the user staring at an apparently empty application -
  * so errors are surfaced, and successes are left alone.
  *
- * Each scheduled moment gets one attempt. After a failure `lastAutoMs` has not
- * moved, so `planAutoBackup` would still call the moment overdue and a retry
- * would follow immediately, then again: a busy loop aimed at a disk that is
- * already refusing. Tomorrow is scheduled instead, and a restart reads the
- * real file age and tries again, which is where a second attempt belongs.
+ * A temporarily inaccessible folder is checked again after 15 minutes.
+ * A busy writer or an open restore dialog defers the attempt by one minute.
+ * After a snapshot failure we keep the next scheduled time, avoiding a tight
+ * retry loop. A catch-up in the morning never replaces today's 3 PM run.
  *
  * `runBackup` and `reportFailure` have to be stable references. Both are -
  * `useCallback` over `[db]`, and `toasts.error` likewise - because a fresh
@@ -47,6 +48,7 @@ export function useAutoBackup(
 
     let timer: number | undefined;
     let cancelled = false;
+    let preparationFailed = false;
 
     // Each timeout re-reads the file age, including when Windows wakes late.
     const scheduleAt = (at: number): string => {
@@ -64,14 +66,17 @@ export function useAutoBackup(
         area = await prepareBackupArea("automatic");
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        void logEvent("error", `${context} event=failure stage=schedule stopped=true last=unknown next=none reason=${reason}`);
-        if (!cancelled) reportFailure(`Το αυτόματο αντίγραφο ασφαλείας δεν ολοκληρώθηκε: ${toMessage(err)}`);
+        const next = scheduleAt(Date.now() + PREPARE_RETRY_MS);
+        void logEvent("error", `${context} event=failure stage=schedule last=unknown next=${next} reason=${reason}`);
+        if (!cancelled && !preparationFailed) reportFailure(`Το αυτόματο αντίγραφο ασφαλείας δεν ολοκληρώθηκε: ${toMessage(err)}`);
+        preparationFailed = true;
         return;
       }
       if (cancelled) {
         void logEvent("info", `${context} event=cancelled stage=schedule next=none`);
         return;
       }
+      preparationFailed = false;
       onAreaReady(area);
       const last = area.lastAutoMs === null ? "none" : new Date(area.lastAutoMs).toISOString();
       const plan = planAutoBackup(Date.now(), area.lastAutoMs, AUTO_BACKUP_HOUR);
@@ -83,23 +88,32 @@ export function useAutoBackup(
 
       const startedAt = performance.now();
       const dueAt = new Date(plan.nextAt).toISOString();
-      const plannedNext = new Date(tomorrowAt(Date.now(), AUTO_BACKUP_HOUR)).toISOString();
+      const plannedNext = new Date(nextBackupAt(Date.now(), AUTO_BACKUP_HOUR)).toISOString();
       void logEvent("info", `${context} event=start last=${last} due=${dueAt} next=${plannedNext}`);
-      let stage: AutoBackupStage = "snapshot";
-      let bytes: number;
+      let result: BackupWrite;
       try {
-        bytes = await runBackup(area, (current) => { stage = current; });
+        result = await runBackup(plan.nextAt);
       } catch (err) {
+        const stage = err instanceof BackupFailure ? err.stage : "snapshot";
         const reason = err instanceof Error ? err.message : String(err);
-        const next = scheduleAt(tomorrowAt(Date.now(), AUTO_BACKUP_HOUR));
+        const next = scheduleAt(nextBackupAt(Date.now(), AUTO_BACKUP_HOUR));
         const durationMs = Math.round(performance.now() - startedAt);
         void logEvent("error", `${context} event=failure stage=${stage} durationMs=${durationMs} next=${next} reason=${reason}`);
         if (!cancelled) reportFailure(`Το αυτόματο αντίγραφο ασφαλείας δεν ολοκληρώθηκε: ${toMessage(err)}`);
         return;
       }
-      const next = scheduleAt(tomorrowAt(Date.now(), AUTO_BACKUP_HOUR));
+      if (result.status === "busy") {
+        const next = scheduleAt(Date.now() + 60_000);
+        void logEvent("info", `${context} event=deferred reason=busy next=${next}`);
+        return;
+      }
+      const next = scheduleAt(nextBackupAt(Date.now(), AUTO_BACKUP_HOUR));
+      if (result.status === "current") {
+        void logEvent("info", `${context} event=current next=${next}`);
+        return;
+      }
       const durationMs = Math.round(performance.now() - startedAt);
-      void logEvent("info", `${context} event=success durationMs=${durationMs} bytes=${bytes} next=${next}`);
+      void logEvent("info", `${context} event=success durationMs=${durationMs} bytes=${result.bytes} next=${next}`);
     };
 
     void tick("startup");

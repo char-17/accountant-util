@@ -1,8 +1,7 @@
 import type { ClientTaskAssignment } from "./types";
 import {
-  currentDeadline,
   describeDeadline,
-  nextDeadline,
+  reminderDeadlines,
   reminderState,
   type Deadline,
   type ReminderState,
@@ -42,37 +41,23 @@ export function getReminderCandidates<T extends ReminderAssignment>(
     if (!assignment.isActive) return [];
     if (assignment.taskIsActive === false) return [];
 
-    const current = currentDeadline(assignment, today);
-    const currentMonth = current ? deadlineMonth(current.dueOn) : 0;
-    const currentCompleted = current
-      ? completedKeys.has(completedKey(assignment, current.year, currentMonth))
-      : false;
-    const deadline = current && !currentCompleted ? current : nextDeadline(assignment, today);
-    if (!deadline || (assignment.endDate && deadline.dueOn > assignment.endDate)) return [];
-
-    const state = reminderState(deadline, today, assignment.reminderDays);
-    if (state !== "overdue" && state !== "due_soon") return [];
-
-    const month = deadlineMonth(deadline.dueOn);
-    if (completedKeys.has(completedKey(assignment, deadline.year, month))) {
-      return [];
+    const items: ReminderCandidate<T>[] = [];
+    for (const deadline of reminderDeadlines(assignment, today)) {
+      if (completedKeys.has(completedKey(assignment, deadline.year, deadline.month))) continue;
+      const state = reminderState(deadline, today, assignment.reminderDays);
+      if (state !== "overdue" && state !== "due_soon") continue;
+      const label = describeDeadline(deadline);
+      items.push({
+        assignment,
+        deadline,
+        state,
+        label,
+        key: `${assignment.id}:${deadline.dueOn}`,
+        body: `${assignment.clientName} — ${assignment.taskName} (${label})`,
+      });
     }
-
-    const label = describeDeadline(deadline);
-    return [{
-      assignment,
-      deadline,
-      state,
-      label,
-      key: `${assignment.id}:${deadline.dueOn}`,
-      body: `${assignment.clientName} — ${assignment.taskName} (${label})`,
-    }];
+    return items;
   });
-}
-
-function deadlineMonth(dueOn: string): number {
-  const match = /^(\d{4})-(\d{2})/.exec(dueOn);
-  return match ? Number(match[2]) : 0;
 }
 
 function completedKey(assignment: ReminderAssignment, year: number, month: number): string {

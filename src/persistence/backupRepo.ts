@@ -154,7 +154,6 @@ export async function inspectBackup(
   db: Database,
   path: string
 ): Promise<{ valid: boolean; reason?: string; counts?: TableCounts }> {
-  const safe = sanitizeBackupName(path);
   try {
     // A snapshot must at least carry the tables the app needs.
     const rows = await db.select<Array<{ name: string }>>(
@@ -165,7 +164,7 @@ export async function inspectBackup(
       return { valid: false, reason: "Το αρχείο δεν περιέχει τους πίνακες της εφαρμογής." };
     }
 
-    const counts = await countBackup(db, safe);
+    const counts = await countBackup(db, path);
     return { valid: true, counts };
   } catch (err) {
     return { valid: false, reason: err instanceof Error ? err.message : String(err) };
@@ -213,11 +212,9 @@ export async function countBackup(db: Database, path: string): Promise<TableCoun
  * (not dropped) so the schema and its migrations stay intact.
  */
 export async function restoreFromBackup(db: Database, path: string): Promise<TableCounts> {
-  const safe = sanitizeBackupName(path);
+  const before = await countBackup(db, path);
 
-  const before = await countBackup(db, safe);
-
-  await db.execute(`ATTACH DATABASE '${escapeSqlLiteral(safe)}' AS backup_source`);
+  await db.execute(`ATTACH DATABASE '${escapeSqlLiteral(path)}' AS backup_source`);
   try {
     // A table is restored only when both ends hold it. The live database always
     // has the migrations, but a snapshot may predate one - professions are the
@@ -298,13 +295,16 @@ function escapeSqlLiteral(value: string): string {
 
 /** Human-readable one-liner for the confirmation prompt. */
 export function describeCounts(counts: TableCounts): string {
-  const base =
-    `${counts.clients} πελάτες, ` +
-    `${counts.task_types} εργασίες, ` +
-    `${counts.client_task_assignments} αναθέσεις, ` +
-    `${counts.monthly_task_status} μηνιαίες καταστάσεις`;
+  const label = (n: number, singular: string, plural: string) => `${n} ${n === 1 ? singular : plural}`;
+  const parts = [
+    label(counts.clients, "πελάτης", "πελάτες"),
+    label(counts.task_types, "εργασία", "εργασίες"),
+    label(counts.client_task_assignments, "ανάθεση", "αναθέσεις"),
+    label(counts.monthly_task_status, "μηνιαία κατάσταση", "μηνιαίες καταστάσεις"),
+  ];
   // Left out when zero: a snapshot from before professions existed counts none,
   // and announcing "0 επαγγέλματα" would imply the list was emptied rather than
   // that the feature postdates the file.
-  return counts.professions > 0 ? `${base}, ${counts.professions} επαγγέλματα` : base;
+  if (counts.professions > 0) parts.push(label(counts.professions, "επάγγελμα", "επαγγέλματα"));
+  return parts.join(", ");
 }

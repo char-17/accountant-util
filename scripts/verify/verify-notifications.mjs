@@ -130,7 +130,7 @@ export { state } from ${JSON.stringify(stub)};
   });
 
   const today = new Date(2026, 2, 5);
-  const monthly = assignment({ id: 1, periodicity: "monthly" });
+  const monthly = assignment({ id: 1, periodicity: "monthly", startDate: "2026-03-01" });
   const quarterly = assignment({
     id: 2,
     clientId: 102,
@@ -217,6 +217,17 @@ export { state } from ${JSON.stringify(stub)};
   const completedMonthly = ui.getReminderCandidates([monthly], new Set(["101:201:2026:3"]), new Date(2026, 2, 30));
   checkEq("completed monthly task advances to the next period", completedMonthly.length, 0);
 
+  const rollover = assignment({ startDate: "2024-12-01", dueDay: 28 });
+  const pending = (date, keys = []) => ui.getReminderCandidates([rollover], new Set(keys), date);
+  const december = pending(new Date(2024, 11, 31))[0];
+  checkEq("December deadline", december.deadline.dueOn, "2024-12-28");
+  checkEq("same reminder on New Year's Day", pending(new Date(2025, 0, 1))[0]?.key, december.key);
+  checkEq("December remains until completed even after the next deadline",
+    pending(new Date(2025, 1, 1), ["101:201:2025:1"])[0]?.key, december.key);
+  checkEq("completing December retires its reminder",
+    pending(new Date(2025, 0, 1), ["101:201:2024:12"]).length, 0);
+  checkEq("a new reminder does not hide an overdue month", pending(new Date(2025, 0, 25)).length, 2);
+
   function Harness({ enabled }) {
     latest = ui.useDesktopNotifications(enabled);
     return null;
@@ -282,7 +293,7 @@ export { state } from ${JSON.stringify(stub)};
 
   const nextMonthly = ui.getReminderCandidates(
     [monthly],
-    new Set(),
+    new Set(["101:201:2026:3"]),
     new Date(2026, 3, 5)
   );
   await latest.notify(nextMonthly, (item) => item.key, (item) => item.body);

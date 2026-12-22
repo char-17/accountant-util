@@ -64,7 +64,7 @@ export function isDueInMonth(
 }
 
 /**
- * The most recent due date at or before `today`, plus its reminder date.
+ * The deadline for the current period, including a future day in this month.
  * Returns null when the assignment had not started yet.
  */
 export function currentDeadline(
@@ -96,6 +96,35 @@ export function currentDeadline(
   }
 
   return null;
+}
+
+/** All periods whose reminder window has opened, including unresolved past months. */
+export function* reminderDeadlines(
+  assignment: {
+    startDate: string;
+    endDate?: string | null;
+    periodicity: Periodicity;
+    dueDay: number;
+    reminderDays: number;
+  },
+  today: Date
+): Generator<Deadline> {
+  const now = startOfDay(today);
+  const days = Math.max(0, assignment.reminderDays ?? 0);
+  const until = dateIso(addDays(now, days));
+  const end = assignment.endDate && assignment.endDate < until ? assignment.endDate : until;
+  const firstYear = Number(assignment.startDate.slice(0, 4));
+  const lastYear = Number(end.slice(0, 4));
+  if (!firstYear || !lastYear) return;
+  for (let year = firstYear; year <= lastYear; year++) {
+    for (const month of DUE_MONTHS[assignment.periodicity]) {
+      const dueOn = toIso(year, month, assignment.dueDay);
+      if (dueOn > end) return;
+      if (dueOn >= assignment.startDate) {
+        yield buildDeadline(year, month, dueOn, days, now);
+      }
+    }
+  }
 }
 
 /** The next upcoming due date strictly after `today`. */

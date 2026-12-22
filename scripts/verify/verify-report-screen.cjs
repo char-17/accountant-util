@@ -1,11 +1,7 @@
-// Run against the local Vite development server with playwright-core available
-// on the Node module path. The browser uses an isolated profile and SQLite in
-// memory. No command goes to the native application or its database.
+// Each run owns a local Vite server, an isolated browser and in-memory SQLite.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const Database = require('better-sqlite3');
-const { chromium } = require('playwright-core');
+const { withBrowser, createSchema, query } = require('./browser-fixture.cjs');
 
 const db = new Database(':memory:');
 const year = 2024;
@@ -18,12 +14,7 @@ const euros = cents => (cents / 100).toLocaleString('el-GR', { minimumFractionDi
 const date = iso => iso ? iso.split('-').reverse().join('/') : '—';
 
 function fixture() {
-  const migration = fs.readFileSync(path.join(__dirname, '../../src-tauri/src/migration.rs'), 'utf8');
-  const statements = ['migrations', 'financial_migrations'].map(name => migration.split('let ' + name + ' = [')[1].split('];')[0]).join('\n');
-  for (const [, sql] of statements.matchAll(/^\s*"(.+)",/gm)) {
-    try { db.exec(sql); } catch (e) { if (!e.message.includes('duplicate column name')) throw e; }
-  }
-  for (const file of ['billing_tables.sql','billing.sql']) db.exec(fs.readFileSync(path.join(__dirname, '../../src-tauri/src', file), 'utf8'));
+  createSchema(db);
   clients.forEach((name, i) => db.prepare('INSERT INTO clients(id,name) VALUES(?,?)').run(i + 1, name));
   tasks.forEach((name, i) => db.prepare('INSERT INTO task_types(id,name) VALUES(?,?)').run(i + 1, name));
   const assignments = [
@@ -51,17 +42,6 @@ function fixture() {
   }
   // Adjacent year with its own stored service and a payment date in 2024.
   insert.run(1, 1, 2023, 12, 'completed', 888.88, 1, '2024-01-04', 0, null);
-}
-
-function query(kind, sql, params = []) {
-  const values = [];
-  const statement = db.prepare(sql.replace(/\$(\d+)/g, (_, n) => {
-    values.push(params[Number(n) - 1]);
-    return '?';
-  }));
-  if (kind === 'select') return statement.all(...values);
-  const result = statement.run(...values);
-  return { rowsAffected: result.changes, lastInsertId: Number(result.lastInsertRowid) };
 }
 
 const failures = [];
@@ -225,22 +205,109 @@ async function verifyRegressions({page, db, button, table, clientFilter, chooseM
       return api.invoke?.(cmd,payload,...rest);
     }};
   });
-  await button('Αρχείο').click();
-  await page.getByRole('menuitem',{name:'Εξαγωγή CSV'}).click();
-  await page.waitForFunction(() => Boolean(window.fixtureCsv));
-  const csv = await page.evaluate(() => window.fixtureCsv);
+  const exportCsv = async () => {
+    await page.evaluate(() => { window.fixtureCsv = null; });
+    await button('Αρχείο').click();
+    await page.getByRole('menuitem',{name:'Εξαγωγή CSV'}).click();
+    await page.waitForFunction(() => Boolean(window.fixtureCsv));
+    return page.evaluate(() => window.fixtureCsv);
+  };
+  const csv = await exportCsv();
   for (const value of ['Εισπράξεις','Έτος 2024',name,'Α-42','20,00']) assert.ok(csv.includes(value));
   assert.doesNotMatch(csv,/Άλφα|Βήτα|Γάμμα|Αναφορά εργασιών/);
   console.log('PASS invoice validation, fees before issue date and client-scoped annual receipt CSV');
+
+  db.exec(`
+    INSERT INTO monthly_task_status(id,client_id,task_type_id,year,month,status,amount,is_paid,paid_at,is_invoiced,invoiced_at)
+      VALUES(900,90,1,2024,12,'completed',100,1,'2025-01-02',1,'2024-12-10'),
+            (901,90,2,2024,12,'completed',100,0,NULL,0,NULL);
+    INSERT INTO bill_month VALUES('dec',90,2024,12,'Δ-12','2024-12-10',10000,
+      '[{"id":901,"before":100,"wasPaid":0,"fee":10000}]',0,'Cash');
+    INSERT INTO collect_invoice VALUES('jan','dec',NULL,90,'2025-01-02',10000,'Cash');
+  `);
+  await page.getByRole('group',{name:'Είδος αναφοράς'}).getByRole('button',{name:'Εργασίες'}).click();
+  await button('Μηνιαία').click();
+  await chooseMonth(12);
+  for (const filtered of [false, true]) {
+    await page.getByRole('checkbox',{name:'Τιμολογημένα προς είσπραξη'}).setChecked(filtered);
+    const [group] = await table();
+    assert.equal(group.unpaid, '200,00 €');
+    assert.equal(group.rows.length, 2);
+    assert.equal(group.rows.find(row => row[0] === 'Βιβλία')[2], '100,00 €');
+    assert.deepEqual(await page.locator('.reports-totals dd').allInnerTexts(),
+      ['200,00 €','0,00 €','200,00 €','200,00 €']);
+    const december = await exportCsv();
+    assert.ok(december.includes('Σύνολο προς είσπραξη;200,00'));
+    assert.ok(december.includes('Βιβλία;12/2024;100,00;100,00'));
+    assert.ok(december.includes('Δ-12;12/2024;100,00'));
+    assert.equal(december.includes('Τιμολογημένα προς είσπραξη'), filtered);
+    assert.doesNotMatch(december, /02\/01\/2025/);
+  }
+  console.log('PASS both billing routes have the same December cutoff, with and without the filter, in the UI and CSV');
+  await verifyCatalogues(page, db);
 }
 
-async function run(page) {
+async function verifyCatalogues(page, db) {
+  db.exec("INSERT INTO professions(id,name) VALUES(50,'Μηχανικός')");
+  for (const [tab, add, table, original] of [
+    ['Εργασίες', '+ Νέα Εργασία', 'task_types', 'Βιβλία'],
+    ['Επαγγέλματα', '+ Νέο Επάγγελμα', 'professions', 'Μηχανικός'],
+  ]) {
+    const name = 'Δοκιμή ' + tab;
+    const button = (where, label) => where.getByRole('button', { name: label, exact: true });
+    const row = label => page.locator('.task-item').filter({ has: page.getByText(label, { exact: true }) });
+    const read = () => db.prepare('SELECT description FROM '+table+' WHERE name=?').get(name);
+    await page.reload();
+    await button(page, tab).click();
+    await button(row(original), 'Επεξεργασία').click();
+    await button(page, add).click();
+    const form = page.locator('.task-form');
+    const fields = form.getByRole('textbox');
+    await form.waitFor();
+    assert.equal(await page.locator('.task-edit-form').count(), 0);
+    assert.equal(await fields.first().inputValue(), '');
+    await fields.first().fill(original);
+    await fields.last().fill('Πρόχειρο');
+    await button(form, 'Αποθήκευση').click();
+    await page.locator('.toast.error').first().waitFor();
+    assert.equal(await fields.last().inputValue(), 'Πρόχειρο');
+    await fields.first().fill(name);
+    await button(form, 'Αποθήκευση').click();
+    await row(name).waitFor();
+    assert.equal(read().description, 'Πρόχειρο');
+    assert.equal(await row(original).count(), 1);
+    await button(row(name), 'Απενεργοποίηση').click();
+    await button(row(name), 'Ενεργοποίηση').waitFor();
+    assert.equal(read().description, 'Πρόχειρο');
+    await button(page, add).click();
+    await form.waitFor();
+    await button(row(name), 'Επεξεργασία').click();
+    const edit = page.locator('.task-edit-form');
+    assert.equal(await form.count(), 0);
+    await edit.getByRole('textbox').first().fill(original);
+    await button(edit, 'Αποθήκευση').click();
+    await page.locator('.toast.error').filter({hasText:'ενημέρωσης'}).first().waitFor();
+    assert.equal(await edit.getByRole('textbox').last().inputValue(), 'Πρόχειρο');
+    await edit.getByRole('textbox').first().fill(name);
+    await edit.getByRole('textbox').last().fill('');
+    await button(edit, 'Αποθήκευση').click();
+    await edit.waitFor({state:'hidden'});
+    await page.reload();
+    await button(page, tab).click();
+    await row(name).waitFor();
+    assert.equal(read().description, null);
+    assert.equal(await row(name).getByText('Πρόχειρο').count(), 0);
+    console.log('PASS', tab, 'independent forms, retry rejected add/edit, omitted vs cleared description');
+  }
+}
+
+async function run(page, url) {
   page.setDefaultTimeout(4000);
   // Hold the calendar at local half past midnight on leap day.
   await page.clock.setFixedTime(new Date('2024-02-29T00:30:00+02:00'));
   let holdRange;
   await page.exposeFunction('fixtureQuery', async (kind, sql, params) => {
-    const result = query(kind, sql, params);
+    const result = query(db, kind, sql, params);
     if (holdRange && sql.includes('m.month BETWEEN') && params[1] === holdRange.from && params[2] === holdRange.to) {
       holdRange.started();
       await holdRange.gate;
@@ -254,7 +321,7 @@ async function run(page) {
       execute: (sql, p) => window.fixtureQuery('execute', sql, p)
     }; export function useDatabase() { return {db,loading:false,error:null,migrationWarning:null}; }`,
   }));
-  await page.goto('http://localhost:1420/');
+  await page.goto(url);
   const button = name => page.getByRole('button', { name, exact: true });
   const period = name => button(name).click();
   const openReports = () => button('Αναφορές').click();
@@ -292,7 +359,9 @@ async function run(page) {
     const groups = [];
     for (const [index, name] of clients.entries()) {
       if (only && index + 1 !== only) continue;
-      const chosen = rows.filter(r => r.client === index + 1 && r.month >= lo && r.month <= hi);
+      const cutoff = new Date(Date.UTC(year, hi, 0)).toISOString().slice(0, 10);
+      const chosen = rows.filter(r => r.client === index + 1 && r.month >= lo && r.month <= hi)
+        .map(row => row.paidAt > cutoff ? { ...row, paid: false, paidAt: null } : row);
       if (!chosen.length) continue;
       chosen.sort((a, b) => a.month - b.month || (sort || 0) * (a.cents - b.cents));
       const sum = chosen.reduce((acc, r) => acc + (r.cents ?? 0), 0);
@@ -432,7 +501,7 @@ async function run(page) {
   await scenario('previous year by service month, and entirely empty next year', async () => {
     await chooseMonth(1);
     await button('Προηγούμενος μήνας').click();
-    assert.deepEqual((await table()).map(g => [g.total, g.rows[0].slice(1)]), [['888,88 €',['888,88 €','0,00 €','04/01/2024','—']]]);
+    assert.deepEqual((await table()).map(g => [g.total, g.rows[0].slice(1)]), [['888,88 €',['888,88 €','888,88 €','—','—']]]);
     await button('Επόμενος μήνας').click();
     await chooseMonth(12);
     await button('Επόμενος μήνας').click();
@@ -491,6 +560,12 @@ async function run(page) {
     await confirm('Άκυρο');
     assert.equal(saved().is_paid, 0);
     await paid.click();
+    const receiptDate = dialog.getByRole('textbox', {name:'Ημερομηνία είσπραξης', exact:true});
+    await receiptDate.fill('01/03/2024');
+    await dialog.getByRole('button',{name:'Είσπραξη μόνο'}).click();
+    await dialog.getByRole('alert').waitFor();
+    assert.equal(saved().is_paid, 0);
+    await receiptDate.fill('29/02/2024');
     await confirm('Είσπραξη μόνο');
     assert.deepEqual([saved().status, saved().amount, saved().paid_at], ['pending',1234.56,'2024-02-29']);
     assert.equal(await amount.isEditable(),false);
@@ -513,17 +588,20 @@ async function run(page) {
     const picker = dialog.locator('.finance-date-field').filter({has: page.getByRole('textbox', {name:'Ημερομηνία είσπραξης', exact:true})}).locator('input[type="date"]');
     await picker.fill('2026-11-25', {force:true});
     assert.equal(await paidDate.inputValue(), '25/11/2026');
-    await dialog.getByRole('textbox', {name:'Ημερομηνία είσπραξης', exact:true}).fill('02/03/2024');
+    await dialog.getByRole('button', {name:'Επιβεβαίωση διόρθωσης'}).click();
+    await dialog.getByRole('alert').filter({hasText:'μελλοντική'}).waitFor();
+    assert.equal(saved().paid_at, '2024-02-29');
+    await paidDate.fill('28/02/2024');
     await confirm('Επιβεβαίωση διόρθωσης');
     const r = saved();
     const history = JSON.parse(r.corrections_json);
     assert.equal(history.length,1);
     assert.deepEqual([history[0].before.amount,history[0].after.amount,history[0].before.paidAt,history[0].after.paidAt],
-      [1234.56,120,'2024-02-29','2024-03-02']);
-    assert.deepEqual([r.amount,r.paid_at,r.invoiced_at],[120,'2024-03-02','2024-02-29']);
+      [1234.56,120,'2024-02-29','2024-02-28']);
+    assert.deepEqual([r.amount,r.paid_at,r.invoiced_at],[120,'2024-02-28','2024-02-29']);
   });
   const changed = rows.find(r => r.client === 1 && r.task === 1 && r.month === 2);
-  Object.assign(changed,{ cents:12000, paid:true, invoiced:true, paidAt:'2024-03-02', invoicedAt:'2024-02-29' });
+  Object.assign(changed,{ cents:12000, paid:true, invoiced:true, paidAt:'2024-02-28', invoicedAt:'2024-02-29' });
   await openReports();
   await scenario('pending collection and invoice appear immediately and count once', async () => {
     await verifyRange(2,2);
@@ -596,10 +674,6 @@ async function run(page) {
 
 (async () => {
   fixture();
-  const browser = await chromium.launch({channel:'chromium',headless:true,executablePath:process.env.CHROMIUM_PATH});
-  try {
-    const page = await browser.newPage({locale:'en-US',timezoneId:'Europe/Athens',viewport:{width:1440,height:900}});
-    await run(page);
-  } finally { await browser.close(); db.close(); }
+  try { await withBrowser(run); } finally { db.close(); }
   if (failures.length) throw Error(failures.length + ' failing scenarios: ' + failures.join(' | '));
 })().catch(err => { console.error(err.message); process.exitCode = 1; });

@@ -159,6 +159,9 @@ export async function getStatusInRange(
         AND ${dueInMonthSql("m.month")}
         AND NOT EXISTS (SELECT 1 FROM monthly_task_status s WHERE s.client_id=a.client_id
           AND s.task_type_id=a.task_type_id AND s.year=$1 AND s.month=m.month)
+    ), at_cutoff AS (
+      SELECT work.*, (isPaid=1 AND COALESCE(substr(paidAt,1,10),date('now','localtime'))<=$4) AS paidByEnd
+      FROM work
     ), fee_breakdown AS (
       SELECT l.invoice_id, sum(l.cents) AS cents, count(s.amount)=count(*) AS complete
       FROM billing_lines l LEFT JOIN monthly_task_status s ON s.id=l.status_id
@@ -172,13 +175,13 @@ export async function getStatusInRange(
     )
     SELECT w.id, w.clientId, w.clientName, w.taskName, w.taskColor, w.year, w.month,
       w.amount, w.billingReference, w.isInvoiced, w.invoicedAt,
-      CASE WHEN $5=1 THEN 0 ELSE w.isPaid END AS isPaid,
-      CASE WHEN $5=0 THEN w.paidAt END AS paidAt,
+      w.paidByEnd AS isPaid,
+      CASE WHEN w.paidByEnd THEN w.paidAt END AS paidAt,
       l.invoice_id AS invoiceId, i.total AS documentTotal, i.paid AS documentPaid,
       CASE WHEN i.issued<=$4 THEN i.total ELSE 0 END AS documentInvoiced, i.unmatchedFees
-    FROM work w LEFT JOIN billing_lines l ON l.status_id=w.id LEFT JOIN period_invoices i ON i.id=l.invoice_id
+    FROM at_cutoff w LEFT JOIN billing_lines l ON l.status_id=w.id LEFT JOIN period_invoices i ON i.id=l.invoice_id
     WHERE $5=0 OR (l.invoice_id IS NULL AND w.isInvoiced=1 AND substr(w.invoicedAt,1,10)<=$4
-          AND (w.isPaid=0 OR substr(w.paidAt,1,10)>$4))
+          AND NOT w.paidByEnd)
        OR (l.invoice_id IS NOT NULL AND i.issued<=$4 AND i.total>i.paid)
     ORDER BY w.clientName, CASE w.periodicity WHEN 'monthly' THEN 1 WHEN 'quarterly' THEN 2
       WHEN 'semiannual' THEN 3 WHEN 'yearly' THEN 4 ELSE 5 END, w.taskName,w.month`,
@@ -380,8 +383,8 @@ export async function getCompletedKeys(
   const rows = await db.select<Array<{ clientId: number; taskTypeId: number; year: number; month: number }>>(
     `SELECT client_id AS clientId, task_type_id AS taskTypeId, year, month
      FROM monthly_task_status
-     WHERE year BETWEEN $1 AND $2 AND status = 'completed'`,
-    [year - 1, year + 1]
+     WHERE year <= $1 AND status = 'completed'`,
+    [year + 1]
   );
 
   return new Set(rows.map((r) => `${r.clientId}:${r.taskTypeId}:${r.year}:${r.month}`));

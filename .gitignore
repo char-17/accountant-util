@@ -44,6 +44,12 @@ dist-ssr
 !/docs/
 !/lib/
 !/public/
+!/scripts/
+/scripts/*
+!/scripts/verify/
+/scripts/verify/*
+!/scripts/verify/browser-fixture.cjs
+!/scripts/verify/verify-restore-flow.cjs
 !/src/
 !/src-tauri/
 

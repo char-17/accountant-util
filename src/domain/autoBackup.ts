@@ -57,7 +57,8 @@ function nextDayScheduledAt(after: Date, hour: number): number {
 /**
  * Decides between three states, and only three:
  *
- *  - **Before 3 PM today.** Nothing is owed; wait for today's moment. This
+ *  - **Before 3 PM today.** Catch up on a missed previous day if there is
+ *    an older backup. Otherwise wait for today's scheduled time. This
  *    covers a morning launch on a day the program has not run yet, and it is
  *    also what a second launch at 2 PM does after a first one at 10 AM.
  *
@@ -86,13 +87,19 @@ export function planAutoBackup(
   previousDay.setDate(previousDay.getDate() - 1);
   const yesterday = scheduledAt(previousDay, hour);
   if (nowMs < today && lastBackupMs !== null && lastBackupMs < yesterday) {
-    return { dueNow: true, nextAt: today };
+    return { dueNow: true, nextAt: yesterday };
   }
   if (nowMs < today) return { dueNow: false, nextAt: today };
 
   if (lastBackupMs === null || lastBackupMs < today) return { dueNow: true, nextAt: today };
 
   return { dueNow: false, nextAt: nextDayScheduledAt(new Date(nowMs), hour) };
+}
+
+/** Morning catch-up still leaves today's regular backup on the calendar. */
+export function nextBackupAt(nowMs: number, hour: number): number {
+  const today = scheduledAt(new Date(nowMs), hour);
+  return nowMs < today ? today : tomorrowAt(nowMs, hour);
 }
 
 /**

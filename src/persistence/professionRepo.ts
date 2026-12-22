@@ -60,7 +60,7 @@ export async function updateProfession(
   await db.execute(
     `UPDATE professions SET
        name = COALESCE($1, name),
-       description = COALESCE($2, description),
+       description = CASE WHEN $6 THEN $2 ELSE description END,
        color = COALESCE($3, color),
        is_active = COALESCE($4, is_active),
        updated_at = datetime('now')
@@ -74,6 +74,7 @@ export async function updateProfession(
       data.color || null,
       data.isActive === undefined ? null : data.isActive ? 1 : 0,
       id,
+      Number(data.description !== undefined),
     ]
   );
 }
@@ -86,17 +87,8 @@ export async function getUsedProfessionColors(db: Database): Promise<string[]> {
   return rows.map((r) => r.color);
 }
 
-/**
- * Deletes a profession, but first detaches it from any client using it.
- *
- * The column has no ON DELETE SET NULL: SQLite only honours that with the
- * foreign_keys pragma enabled, and the app does not rely on it. Left alone, a
- * client would keep an id pointing at a row that no longer exists, and the
- * profession filter would silently match nothing for them. Deactivating is the
- * softer option and is offered next to this in the UI.
- */
+/** The detach_profession trigger clears client links in the same statement. */
 export async function deleteProfession(db: Database, id: number): Promise<void> {
-  await db.execute("UPDATE clients SET profession_id = NULL WHERE profession_id = $1", [id]);
   await db.execute("DELETE FROM professions WHERE id = $1", [id]);
 }
 
@@ -120,36 +112,26 @@ export const DEFAULT_PROFESSIONS = [
 ] as const;
 
 /**
- * Adds any of DEFAULT_PROFESSIONS that is not there yet, and returns how many.
- *
- * Additive and never overwriting: a profession the user has renamed, recoloured
- * or deactivated is left exactly as it is. Matching runs through foldGreek, so
- * "Εργολάβος" and "Εργολαβος" - the same word with and without the tonos - are
- * one entry rather than two nearly identical rows in the picker.
+ * Seed a never-used catalogue in one statement, even if two windows start
+ * together. AUTOINCREMENT keeps its high-water mark after the last deletion.
  */
 export async function seedDefaultProfessions(db: Database): Promise<number> {
-  const existing = await db.select<Array<{ name: string; color: string }>>(
-    "SELECT name, color FROM professions"
+  const colors: string[] = [];
+  const values = DEFAULT_PROFESSIONS.flatMap(name => {
+    const color = getAvailableColor(colors);
+    colors.push(color);
+    return [name, color];
+  });
+  const rows = DEFAULT_PROFESSIONS.map((_, i) => `($${2 * i + 1}, $${2 * i + 2})`);
+  const result = await db.execute(
+    `WITH defaults(name, color) AS (VALUES ${rows.join(", ")})
+     INSERT INTO professions (name, color)
+     SELECT name, color FROM defaults
+     WHERE NOT EXISTS (SELECT 1 FROM professions)
+       AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='professions' AND seq>0)`,
+    values
   );
-  const present = new Set(existing.map((r) => foldGreek(r.name)));
-  // Colours only. The filter below is an exact match against the palette, and
-  // a set that also held the names would still work by accident - it would just
-  // be carrying a list it never reads.
-  const taken = new Set(existing.map((r) => r.color));
-
-  let added = 0;
-  for (const name of DEFAULT_PROFESSIONS) {
-    if (present.has(foldGreek(name))) continue;
-    const color = getAvailableColor([...taken]);
-    taken.add(color);
-    await db.execute(
-      "INSERT INTO professions (name, color) VALUES ($1, $2)",
-      [name, color]
-    );
-    present.add(foldGreek(name));
-    added++;
-  }
-  return added;
+  return result.rowsAffected;
 }
 
 /**

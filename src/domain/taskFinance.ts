@@ -48,6 +48,9 @@ export function applyFinancialChange(before: FinancialValues, change: FinancialC
   if (next.isPaid && !isCalendarDate(next.paidAt) && !(before.isPaid && next.paidAt === before.paidAt)) {
     throw Error("Συμπληρώστε έγκυρη ημερομηνία είσπραξης.");
   }
+  if (next.isPaid && next.paidAt && next.paidAt > localDate()) {
+    throw Error("Η ημερομηνία είσπραξης δεν μπορεί να είναι μελλοντική.");
+  }
   if (next.isInvoiced && !isCalendarDate(next.invoicedAt) && !(before.isInvoiced && next.invoicedAt === before.invoicedAt)) {
     throw Error("Συμπληρώστε έγκυρη ημερομηνία τιμολογίου.");
   }

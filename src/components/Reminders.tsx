@@ -91,7 +91,7 @@ export function Reminders({
           {items.map((item) => (
           // A button rather than a div: the reminder is clickable, so it has to
           // be reachable by keyboard and announced as activatable.
-          <li key={item.assignment.id} className={`reminder-item ${item.state}`}>
+          <li key={`${item.assignment.id}:${item.dueOn}`} className={`reminder-item ${item.state}`}>
             <button
               className="reminder-link"
               onClick={() => onFocusClient(item.assignment.clientId, item.year, item.month)}

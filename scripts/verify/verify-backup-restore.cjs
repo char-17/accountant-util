@@ -282,7 +282,7 @@ const modernCounts = await repo.countBackup(ldb, modernBackup);
 checkEq('the modern snapshot counts its professions', modernCounts.professions, 1);
 check(
   'and says so in the confirmation text',
-  repo.describeCounts(modernCounts).includes('επαγγέλματα'),
+  repo.describeCounts(modernCounts).includes('1 επάγγελμα'),
   `- got: ${repo.describeCounts(modernCounts)}`
 );
 

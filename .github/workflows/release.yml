@@ -45,6 +45,10 @@ jobs:
         env:
           npm_config_node_gyp: ${{ github.workspace }}/node_modules/node-gyp/bin/node-gyp.js
 
+      - name: Install Chromium for browser checks
+        if: steps.plan.outputs.tag != ''
+        run: npx playwright-core install chromium
+
       - name: Check
         if: steps.plan.outputs.tag != ''
         run: npm run verify:ci

@@ -414,7 +414,7 @@ function App() {
         const counts = await backup.restore();
         // The dialog was dismissed or the user declined the confirmation.
         if (counts === null) return;
-        toasts.success(`Επαναφορά ολοκληρώθηκε (${counts.clients} πελάτες).`);
+        toasts.success(`Η επαναφορά ολοκληρώθηκε (${counts.clients} ${counts.clients === 1 ? "πελάτης" : "πελάτες"}).`);
       },
       { success: "", failure: "Αποτυχία επαναφοράς" }
     );
@@ -470,8 +470,17 @@ function App() {
     await refreshStatus().catch(() => toasts.error("Η αλλαγή αποθηκεύτηκε, αλλά η λίστα δεν ανανεώθηκε."));
   };
 
+  // The form must distinguish a rejected save from a successful void action.
+  const saveCatalogEntry = async (
+    action: () => Promise<void>,
+    messages: { success: string; failure: string }
+  ) => (await toasts.run(async () => {
+    await action();
+    return true;
+  }, messages)) === true;
+
   const handleTaskCreated = async (data: Pick<TaskType, "name" | "color" | "description">) => {
-    await toasts.run(
+    return saveCatalogEntry(
       async () => {
         await createTask(data);
         handleRefresh();
@@ -481,7 +490,7 @@ function App() {
   };
 
   const handleTaskUpdated = async (id: number, data: Partial<TaskType>) => {
-    await toasts.run(
+    return saveCatalogEntry(
       async () => {
         await updateTask(id, data);
         handleRefresh();
@@ -505,7 +514,7 @@ function App() {
     description?: string | null;
     color: string;
   }) => {
-    await toasts.run(
+    return saveCatalogEntry(
       async () => {
         await createProfession(data);
       },
@@ -520,7 +529,7 @@ function App() {
     id: number,
     data: Partial<Profession>
   ) => {
-    await toasts.run(
+    return saveCatalogEntry(
       async () => {
         await updateProfession(id, data);
         void refreshStatus();

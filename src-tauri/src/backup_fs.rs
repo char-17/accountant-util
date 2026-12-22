@@ -1,24 +1,6 @@
-//! The filesystem side of backups: where they live, and the handful of things
-//! SQLite cannot do for itself.
-//!
-//! `VACUUM INTO` writes the snapshot through the SQL plugin. What it cannot do
-//! is create the folder it is about to write into, replace a file that is
-//! already there, or report how old the last automatic backup is. The frontend
-//! cannot do those either: the ACL grants it `fs:allow-write-text-file` and
-//! nothing else, and the installation folder could not be named in a
-//! capability regardless - its path does not exist until the installer has
-//! run, and a scope written before that cannot name it.
-//!
-//! So the folder sits behind two commands, and the frontend never builds a
-//! path itself. That is what `BackupArea` is for: if the TypeScript side were
-//! assembling `backups/manual/...` out of its own constants, the two languages
-//! would have to agree forever, and `audit-config.cjs` exists precisely because
-//! they do not agree forever.
-//!
-//! The two commands are thin on purpose. They resolve the real installation
-//! directory and hand the paths to `prepare` and `promote`, which do the work
-//! and take their directories as arguments - so the behaviour under test is the
-//! behaviour that ships, and the tests never touch an installation.
+//! Backups and restores are serialized by a file lock next to the live database.
+//! Only the native writer owns staging.db. Inspecting the backup folders is
+//! safe even when another window or process is writing a snapshot.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,12 +53,8 @@ const AUTO_FINAL: &str = "backup.db";
 pub struct BackupArea {
     /// The live SQLite database used by the application.
     pub database_path: String,
-    /// Folder for snapshots the user asks for. The caller appends its own
-    /// timestamped file name - the timestamp is made in the frontend, where
-    /// the user's clock and locale already are.
+    /// Folder for manual snapshots, named using the local clock.
     pub manual_dir: String,
-    /// Where the next automatic snapshot is written, before it is renamed in.
-    pub auto_staging: String,
     /// Where the automatic snapshot ends up, and the only file it keeps.
     pub auto_final: String,
     /// Modification time of the current automatic backup, in milliseconds
@@ -101,42 +79,14 @@ fn backup_dir(kind: &str) -> Result<PathBuf, String> {
     Ok(install_dir()?.join(BACKUP_ROOT).join(kind))
 }
 
-/// Makes the backup area usable and reports where everything lives.
-///
-/// Three jobs, because the caller needs all three before it can write anything
-/// and each is useless without the others:
-///
-///  1. **Create the folders.** `VACUUM INTO` cannot make a directory, so a
-///     path to a folder that does not exist is a backup that silently fails.
-///
-///  2. **Clear a staging file left behind by an interrupted run.** A crash
-///     during `VACUUM INTO` leaves a partial file that would make every later
-///     attempt fail, because `VACUUM INTO` will not write onto an existing
-///     file. Deleting it is safe by construction: the final file is never
-///     touched by a write, so whatever `staging.db` holds, `backup.db` still
-///     holds yesterday's complete snapshot. On the very first run there is no
-///     yesterday, and the next scheduled attempt replaces what was lost.
-///
-///  3. **Read the age of the current automatic backup**, which is what the
-///     daily schedule compares against today's 3 PM.
-///
-/// Called once before any backup and once at startup for the schedule, so it
-/// has to be idempotent - and it is: every step either creates something that
-/// is already there or removes something that should not be.
+/// Resolve the layout without touching an in-progress snapshot.
 fn prepare(manual: &Path, auto: &Path) -> Result<BackupArea, String> {
     fs::create_dir_all(manual)
         .map_err(|err| format!("Δεν ήταν δυνατή η δημιουργία του φακέλου αντιγράφων: {err}"))?;
     fs::create_dir_all(auto)
         .map_err(|err| format!("Δεν ήταν δυνατή η δημιουργία του φακέλου αυτόματων: {err}"))?;
 
-    let staging = auto.join(AUTO_STAGING);
     let final_path = auto.join(AUTO_FINAL);
-    if staging.exists() {
-        // Leftover from a run that did not finish. Dropping it never costs the
-        // real backup, which is the file this never writes to.
-        fs::remove_file(&staging)
-            .map_err(|err| format!("Δεν ήταν δυνατή η καθαριστική του προσωρινού αρχείου: {err}"))?;
-    }
 
     Ok(BackupArea {
         database_path: as_string(
@@ -147,7 +97,6 @@ fn prepare(manual: &Path, auto: &Path) -> Result<BackupArea, String> {
                 .ok_or_else(|| "Δεν ήταν δυνατό να προσδιοριστεί η βάση δεδομένων.".to_string())?,
         ),
         manual_dir: as_string(manual),
-        auto_staging: as_string(&staging),
         auto_final: as_string(&final_path),
         last_auto_ms: modified_ms(&final_path),
     })
@@ -164,7 +113,7 @@ fn prepare(manual: &Path, auto: &Path) -> Result<BackupArea, String> {
 ///
 /// If the rename fails, nothing has happened: staging keeps the new snapshot
 /// and `backup.db` keeps yesterday's, so no data is lost either way, and the
-/// next run's `prepare` clears staging for a fresh attempt.
+/// next automatic writer clears staging under the same lock.
 fn promote(staging: &Path, final_path: &Path) -> Result<u64, String> {
     let metadata = fs::metadata(staging)
         .map_err(|err| format!("Δεν ήταν δυνατή η ανάγνωση του προσωρινού αντιγράφου: {err}"))?;
@@ -178,8 +127,7 @@ fn promote(staging: &Path, final_path: &Path) -> Result<u64, String> {
     Ok(metadata.len())
 }
 
-/// Resolves the backup area: creates the folders, clears a staging file left
-/// by an interrupted run, and reports the age of the automatic backup.
+/// Resolve folders and read the last successful automatic backup time.
 ///
 /// The scheduler logs its own errors with the operation ID and next run.
 /// Other callers keep the native error record.
@@ -190,7 +138,7 @@ pub fn prepare_backup_area(app: AppHandle, automatic: Option<bool>) -> Result<Ba
         let mut area = prepare(&manual, &auto)?;
         let database = app
             .path()
-            .app_data_dir()
+            .app_config_dir()
             .map_err(|err| format!("Δεν ήταν δυνατή η εύρεση του φακέλου δεδομένων: {err}"))?
             .join("accountant.db");
         area.database_path = as_string(&database);
@@ -203,15 +151,104 @@ pub fn prepare_backup_area(app: AppHandle, automatic: Option<bool>) -> Result<Ba
     }
 }
 
-/// Swaps in the staged snapshot and returns its size to the scheduler's log.
-#[tauri::command]
-pub fn promote_auto_backup() -> Result<u64, String> {
-    let auto = backup_dir(AUTO_DIR)?;
-    promote(&auto.join(AUTO_STAGING), &auto.join(AUTO_FINAL))
+/// Closing the handle releases the OS lock, including on process termination.
+/// Keep the lock file itself in place so every process locks the same file.
+fn backup_lock(live: &Path) -> Result<Option<fs::File>, String> {
+    let file = fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(false)
+        .open(live.with_extension("backup.lock"))
+        .map_err(|err| format!("Αποτυχία ανοίγματος του αρχείου κλειδώματος: {err}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(format!("Αποτυχία κλειδώματος αντιγράφου: {err}")),
+    }
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum BackupWrite {
+    Busy,
+    Current,
+    Written { path: String, bytes: u64 },
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct BackupFailure {
+    stage: &'static str,
+    reason: String,
+}
+
+impl From<String> for BackupFailure {
+    fn from(reason: String) -> Self {
+        Self { stage: "snapshot", reason }
+    }
+}
+
+async fn snapshot_database(live: &Path, target: &Path) -> Result<(), String> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(live).read_only(true).create_if_missing(false);
+    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await
+        .map_err(|err| format!("Δεν ήταν δυνατό το άνοιγμα της βάσης: {err}"))?;
+    let result = sqlx::query("VACUUM INTO ?").bind(as_string(target)).execute(&pool).await;
+    pool.close().await;
+    result.map(|_| ()).map_err(|err| format!("Αποτυχία δημιουργίας αντιγράφου: {err}"))
+}
+
+async fn write_backup(
+    live: &Path,
+    manual: &Path,
+    auto: &Path,
+    due_at: Option<i64>,
+) -> Result<BackupWrite, BackupFailure> {
+    let Some(_guard) = backup_lock(live)? else { return Ok(BackupWrite::Busy) };
+    let area = prepare(manual, auto)?;
+    let (target, destination) = if let Some(due) = due_at {
+        // Another instance may have finished between the scheduler's check and our lock.
+        if area.last_auto_ms.is_some_and(|last| last >= due) {
+            return Ok(BackupWrite::Current);
+        }
+        let staging = auto.join(AUTO_STAGING);
+        match fs::remove_file(&staging) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(format!("Αποτυχία καθαρισμού προσωρινού αντιγράφου: {err}").into()),
+        }
+        (staging, auto.join(AUTO_FINAL))
+    } else {
+        let stamp = chrono::Local::now().format("backup-%Y-%m-%d_%H-%M-%S").to_string();
+        let mut path = manual.join(format!("{stamp}.db"));
+        let mut index = 2;
+        while path.try_exists().map_err(|err| err.to_string())? {
+            path = manual.join(format!("{stamp}-{index}.db"));
+            index += 1;
+        }
+        (path.clone(), path)
+    };
+    fs::File::create_new(&target).map_err(|err| format!("Αποτυχία δημιουργίας αρχείου: {err}"))?;
+    if let Err(reason) = snapshot_database(live, &target).await {
+        let _ = fs::remove_file(&target);
+        return Err(reason.into());
+    }
+    let bytes = if due_at.is_some() {
+        promote(&target, &destination).map_err(|reason| BackupFailure { stage: "promote", reason })?
+    } else {
+        fs::metadata(&target).map_err(|err| err.to_string())?.len()
+    };
+    Ok(BackupWrite::Written { path: as_string(&destination), bytes })
+}
+
+/// Only the deadline crosses IPC. Both source and destination are native paths.
+#[tauri::command]
+pub async fn write_database_backup(
+    app: AppHandle,
+    due_at: Option<i64>,
+) -> Result<BackupWrite, BackupFailure> {
+    let live = app.path().app_config_dir().map_err(|err| err.to_string())?.join("accountant.db");
+    write_backup(&live, &backup_dir(MANUAL_DIR)?, &backup_dir(AUTO_DIR)?, due_at).await
+}
+
+#[derive(Debug, serde::Serialize)]
 pub struct BackupCounts {
     pub clients: i64,
     pub professions: i64,
@@ -279,29 +316,34 @@ pub async fn inspect_backup_database(source_path: String) -> Result<BackupCounts
 }
 
 /// Replaces the live database file only after the frontend has closed the SQL
-/// pool. Removing WAL sidecars is essential: otherwise SQLite could replay old
-/// pages into the newly copied database on its next open.
+/// pool. The frontend cannot override the destination.
 #[tauri::command]
 pub async fn restore_database_file<R: Runtime>(
     app: AppHandle<R>,
     source_path: String,
 ) -> Result<BackupCounts, String> {
-    let source = PathBuf::from(&source_path);
-    let source_absolute = source.canonicalize().map_err(|err| format!("Backup not found: {err}"))?;
     let live_dir = app.path().app_config_dir().map_err(|err| format!("Database directory unavailable: {err}"))?;
-    fs::create_dir_all(&live_dir).map_err(|err| format!("Database directory unavailable: {err}"))?;
-    let live = live_dir.join("accountant.db");
-    if live.exists() && source_absolute == live.canonicalize().unwrap_or(live.clone()) {
+    restore_into(&live_dir.join("accountant.db"), Path::new(&source_path)).await
+}
+
+async fn restore_into(live: &Path, source: &Path) -> Result<BackupCounts, String> {
+    let _guard = backup_lock(live)?
+        .ok_or_else(|| "Γίνεται ήδη δημιουργία ή επαναφορά αντιγράφου.".to_string())?;
+    let source_absolute = source.canonicalize().map_err(|err| format!("Backup not found: {err}"))?;
+    if source_absolute == live.canonicalize().map_err(|err| err.to_string())? {
         return Err("The selected backup is the live database.".to_string());
     }
 
     // VACUUM INTO reads a consistent view of the selected database, including committed WAL pages.
-    let snapshot = std::env::temp_dir().join(format!("accountant-restore-{}-{}.db", std::process::id(), chrono::Utc::now().timestamp_micros()));
+    // Stage alongside the original so the final rename is on the same volume.
+    let snapshot = live.with_extension(format!(
+        "restore-{}-{}.db", std::process::id(), chrono::Utc::now().timestamp_micros()
+    ));
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&source_absolute).read_only(true).create_if_missing(false);
     let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await
         .map_err(|err| format!("Backup could not be opened: {err}"))?;
-    let quoted = snapshot.to_string_lossy().replace('\'', "''");
-    let result = sqlx::query(&format!("VACUUM INTO '{quoted}'")).execute(&pool).await;
+    fs::File::create_new(&snapshot).map_err(|err| format!("Restore staging failed: {err}"))?;
+    let result = sqlx::query("VACUUM INTO ?").bind(as_string(&snapshot)).execute(&pool).await;
     pool.close().await;
     if let Err(err) = result {
         let _ = fs::remove_file(&snapshot);
@@ -312,31 +354,20 @@ pub async fn restore_database_file<R: Runtime>(
         Err(err) => { let _ = fs::remove_file(&snapshot); return Err(err); }
     };
 
-    let staging = live.with_extension("restore-staging.db");
-    if let Err(err) = fs::copy(&snapshot, &staging) {
-        let _ = fs::remove_file(&snapshot);
-        return Err(format!("Restore staging failed: {err}"));
-    }
-    let previous = live.with_extension("restore-previous.db");
-    if live.exists() {
-        if let Err(err) = fs::rename(&live, &previous) {
-            let _ = fs::remove_file(&staging);
-            let _ = fs::remove_file(&snapshot);
-            return Err(format!("The current database could not be preserved: {err}"));
+    // Never discard a journal belonging to the original database. Refuse
+    // before replacing it if another connection may still be using it.
+    let replace = || {
+        for suffix in ["db-wal", "db-shm", "db-journal"] {
+            if live.with_extension(suffix).try_exists().map_err(|err| err.to_string())? {
+                return Err("Η βάση χρησιμοποιείται ακόμη. Δοκιμάστε ξανά.".to_string());
+            }
         }
+        fs::rename(&snapshot, live).map_err(|err| format!("Database restore failed: {err}"))
+    };
+    if let Err(err) = replace() {
+        let _ = fs::remove_file(snapshot);
+        return Err(err);
     }
-    if let Err(err) = fs::rename(&staging, &live) {
-        if previous.exists() { let _ = fs::rename(&previous, &live); }
-        let _ = fs::remove_file(&staging);
-        let _ = fs::remove_file(&snapshot);
-        return Err(format!("Database restore failed: {err}"));
-    }
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{}", live.to_string_lossy(), suffix));
-        if sidecar.exists() { fs::remove_file(&sidecar).map_err(|err| format!("Stale database sidecar could not be removed: {err}"))?; }
-    }
-    let _ = fs::remove_file(previous);
-    let _ = fs::remove_file(snapshot);
     Ok(counts)
 }
 
@@ -369,7 +400,6 @@ mod tests {
         assert!(manual.is_dir(), "manual folder created");
         assert!(auto.is_dir(), "auto folder created");
         assert_eq!(area.manual_dir, as_string(&manual));
-        assert_eq!(area.auto_staging, as_string(&auto.join(AUTO_STAGING)));
         assert_eq!(area.auto_final, as_string(&auto.join(AUTO_FINAL)));
         assert_eq!(area.last_auto_ms, None, "a fresh area has no history");
 
@@ -392,27 +422,31 @@ mod tests {
     }
 
     #[test]
-    fn a_staging_file_from_a_crash_is_cleared_and_the_real_backup_survives() {
-        // A partial staging file would make every later VACUUM INTO fail,
-        // because the target already exists. Clearing it must not cost the
-        // snapshot that is already in place.
-        let root = scratch("stale");
-        let manual = root.join("manual");
-        let auto = root.join("auto");
-        fs::create_dir_all(&auto).unwrap();
-        fs::write(auto.join(AUTO_FINAL), "yesterday").unwrap();
-        fs::write(auto.join(AUTO_STAGING), "half-written").unwrap();
-
-        prepare(&manual, &auto).expect("stale staging should be removable");
-
-        assert!(!auto.join(AUTO_STAGING).exists(), "staging cleared");
-        assert_eq!(
-            fs::read_to_string(auto.join(AUTO_FINAL)).unwrap(),
-            "yesterday",
-            "the real backup must be untouched"
-        );
-
-        let _ = fs::remove_dir_all(&root);
+    fn concurrent_operations_leave_staging_and_the_last_good_snapshot_alone() {
+        tauri::async_runtime::block_on(async {
+            let root = scratch("concurrent");
+            let live = root.join("accountant.db");
+            let manual = root.join("manual");
+            let auto = root.join("auto");
+            prepare(&manual, &auto).unwrap();
+            let staging = auto.join(AUTO_STAGING);
+            let previous = auto.join(AUTO_FINAL);
+            fs::write(&previous, "yesterday").unwrap();
+            let guard = backup_lock(&live).unwrap().unwrap();
+            fs::write(&staging, "in progress").unwrap();
+            prepare(&manual, &auto).unwrap();
+            for due in [None, Some(i64::MAX)] {
+                assert!(matches!(write_backup(&live, &manual, &auto, due).await.unwrap(), BackupWrite::Busy));
+            }
+            assert!(restore_into(&live, &previous).await.unwrap_err().contains("ήδη"));
+            assert_eq!(fs::read_to_string(&staging).unwrap(), "in progress");
+            drop(guard);
+            // Simulate a crash followed by a failed snapshot. The last good file survives.
+            assert!(write_backup(&live, &manual, &auto, Some(i64::MAX)).await.is_err());
+            assert!(!staging.exists());
+            assert_eq!(fs::read_to_string(&previous).unwrap(), "yesterday");
+            fs::remove_dir_all(root).unwrap();
+        });
     }
 
     #[test]
@@ -498,15 +532,15 @@ mod tests {
             area.manual_dir
         );
         assert!(Path::new(&area.manual_dir).is_dir(), "manual folder created");
-        assert!(Path::new(&area.auto_staging).parent().unwrap().is_dir(), "auto folder created");
+        assert!(auto.is_dir(), "auto folder created");
         assert_eq!(area.last_auto_ms, None, "nothing backed up yet");
 
         // And the swap works end to end: write staging as `VACUUM INTO` would,
         // promote, and find the snapshot where the schedule reads its age.
-        fs::write(&area.auto_staging, "snapshot").unwrap();
-        promote_auto_backup().expect("a staged snapshot should promote");
+        fs::write(&auto.join(AUTO_STAGING), "snapshot").unwrap();
+        promote(&auto.join(AUTO_STAGING), &auto.join(AUTO_FINAL)).expect("a staged snapshot should promote");
         assert_eq!(fs::read_to_string(&area.auto_final).unwrap(), "snapshot");
-        assert!(!Path::new(&area.auto_staging).exists(), "staging consumed");
+        assert!(!auto.join(AUTO_STAGING).exists(), "staging consumed");
         assert!(
             prepare(&manual, &auto).unwrap().last_auto_ms.is_some(),
             "the promoted file is what the schedule sees as the last backup"
@@ -520,7 +554,7 @@ mod tests {
     #[test]
     fn the_area_serialises_under_the_names_the_frontend_reads() {
         // The TypeScript interface in src/persistence/backupArea.ts declares
-        // manualDir, autoStaging, autoFinal and lastAutoMs. Tauri ships the
+        // manualDir, autoFinal and lastAutoMs. Tauri ships the
         // command's return value through serde, so a field name that disagrees
         // here reaches JavaScript as `undefined` - and the first backup writes
         // to a path of "undefined", in an installed build only, because
@@ -537,7 +571,7 @@ mod tests {
         let object = value.as_object().expect("the area serialises as an object");
         let keys: Vec<&str> = object.keys().map(String::as_str).collect();
 
-        for expected in ["manualDir", "autoStaging", "autoFinal", "lastAutoMs"] {
+        for expected in ["manualDir", "autoFinal", "lastAutoMs"] {
             assert!(keys.contains(&expected), "missing {expected}; got {keys:?}");
         }
         assert_eq!(
@@ -553,6 +587,27 @@ mod tests {
         assert!(value["lastAutoMs"].as_i64().unwrap_or(0) > 0, "got {value}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Called by verify-restore-flow.cjs. Only the application's directory
+    // resolution is replaced. Return the actual serde payload to the hook.
+    #[test]
+    #[ignore = "requires the temporary SQLite fixture from verify-restore-flow.cjs"]
+    fn restore_fixture_command() {
+        let name = std::env::var("RESTORE_FIXTURE").unwrap();
+        assert!(name.starts_with("au-restore-") && Path::new(&name).components().count() == 1);
+        let root = std::env::temp_dir().join(name);
+        let source = PathBuf::from(std::env::var_os("RESTORE_SOURCE").unwrap());
+        assert_eq!(source.parent(), Some(root.as_path()));
+        let command = std::env::var("RESTORE_COMMAND").unwrap();
+        let result = tauri::async_runtime::block_on(async {
+            match command.as_str() {
+                "inspect_backup_database" => inspect_backup_database(as_string(&source)).await,
+                "restore_database_file" => restore_into(&root.join("accountant.db"), &source).await,
+                _ => panic!("unexpected command"),
+            }
+        });
+        println!("RESULT={}", serde_json::to_string(&result).unwrap());
     }
 
     #[test]
@@ -586,26 +641,24 @@ mod tests {
                 .unwrap();
             assert!(source.with_extension("db-wal").exists(), "committed data should still be in the WAL");
 
-            // This mirrors restore_database_file: read the selected database
-            // through a read-only pool, then materialise a standalone copy.
-            let reader_options = sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&source)
-                .read_only(true)
-                .create_if_missing(false);
-            let reader = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(reader_options)
-                .await
-                .unwrap();
-            let quoted = snapshot.to_string_lossy().replace('\'', "''");
-            sqlx::query(&format!("VACUUM INTO '{quoted}'"))
-                .execute(&reader)
-                .await
-                .unwrap();
-            reader.close().await;
+            let manual = root.join("manual");
+            let auto = root.join("auto");
+            let due = now_ms() - 1000;
+            let written = write_backup(&source, &manual, &auto, Some(due)).await.unwrap();
+            assert!(matches!(written, BackupWrite::Written { bytes, .. } if bytes > 0));
+            assert_eq!(count_backup_file(&auto.join(AUTO_FINAL)).await.unwrap().clients, 1);
+            assert!(matches!(write_backup(&source, &manual, &auto, Some(due)).await.unwrap(), BackupWrite::Current));
+            for _ in 0..2 {
+                let BackupWrite::Written { path, .. } = write_backup(&source, &manual, &auto, None).await.unwrap()
+                    else { panic!("manual backup should always write a new snapshot") };
+                assert_eq!(count_backup_file(Path::new(&path)).await.unwrap().clients, 1);
+            }
+            assert_eq!(fs::read_dir(&manual).unwrap().count(), 2);
 
-            let counts = count_backup_file(&snapshot).await.unwrap();
+            fs::File::create(&snapshot).unwrap();
+            let counts = restore_into(&snapshot, &source).await.unwrap();
             assert_eq!(counts.clients, 1, "snapshot retains the committed WAL row");
+            assert_eq!(count_backup_file(&snapshot).await.unwrap().clients, 1);
 
             writer.close().await;
             let _ = fs::remove_dir_all(root);

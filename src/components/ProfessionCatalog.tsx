@@ -9,8 +9,8 @@ interface ProfessionCatalogProps {
   professions: Profession[];
   /** How many clients carry each profession, for the delete confirmation. */
   clientCounts?: Record<number, number>;
-  onCreate: (data: { name: string; description?: string | null; color: string }) => Promise<void>;
-  onUpdate: (id: number, data: Partial<Profession>) => Promise<void>;
+  onCreate: (data: { name: string; description?: string | null; color: string }) => Promise<boolean>;
+  onUpdate: (id: number, data: Partial<Profession>) => Promise<boolean>;
   onDelete: (id: number) => Promise<void>;
   /** The first palette colour not yet taken, asked of the database. */
   suggestColor: () => Promise<string>;
@@ -30,8 +30,8 @@ export function ProfessionCatalog({
   onDelete,
   suggestColor,
 }: ProfessionCatalogProps) {
-  const [isAdding, setIsAdding] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const isAdding = editingId === "new";
   const [formData, setFormData] = useState({ name: "", description: "", color: "" });
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -46,13 +46,15 @@ export function ProfessionCatalog({
   // Asked each time the form opens, not once at mount: the list of taken
   // colours is whatever is in the database when the user reaches for "+ Νέο".
   const startAdding = async () => {
-    setFormData({ name: "", description: "", color: await suggestColor() });
+    setSaving(true);
+    const color = await suggestColor().catch(() => MUTED_PALETTE[0]);
+    setFormData({ name: "", description: "", color });
     setError("");
-    setIsAdding(true);
+    setEditingId("new");
+    setSaving(false);
   };
 
   const cancel = () => {
-    setIsAdding(false);
     setEditingId(null);
     setError("");
   };
@@ -64,12 +66,12 @@ export function ProfessionCatalog({
     }
     setSaving(true);
     try {
-      await onCreate({
+      const saved = await onCreate({
         name: formData.name.trim(),
         description: formData.description,
         color: formData.color,
       });
-      cancel();
+      if (saved) cancel();
     } catch (err) {
       // Surface the reason rather than closing the form as if it had worked.
       setError(toMessage(err));
@@ -79,17 +81,17 @@ export function ProfessionCatalog({
   }
 
   async function handleSaveEdit() {
-    if (!editingId) return;
+    if (typeof editingId !== "number") return;
+    if (!formData.name.trim()) return setError("Το όνομα επαγγέλματος είναι υποχρεωτικό");
     setSaving(true);
+    setError("");
     try {
-      await onUpdate(editingId, {
+      const saved = await onUpdate(editingId, {
         name: formData.name.trim(),
         description: formData.description,
         color: formData.color,
       });
-      setEditingId(null);
-      setFormData({ name: "", description: "", color: "" });
-      setError("");
+      if (saved) cancel();
     } catch (err) {
       setError(toMessage(err));
     } finally {
@@ -115,7 +117,7 @@ export function ProfessionCatalog({
     <div className="task-catalog profession-catalog">
       <div className="task-catalog-header">
         <h2>Κατάλογος Επαγγελμάτων</h2>
-        <button className="btn-primary" onClick={startAdding}>
+        <button className="btn-primary" disabled={saving || isAdding} onClick={startAdding}>
           + Νέο Επάγγελμα
         </button>
       </div>
@@ -161,7 +163,7 @@ export function ProfessionCatalog({
             <button className="btn-primary" onClick={handleAdd} disabled={saving}>
               {saving ? "Αποθήκευση..." : "Αποθήκευση"}
             </button>
-            <button className="btn-secondary" onClick={cancel}>
+            <button className="btn-secondary" disabled={saving} onClick={cancel}>
               Άκυρο
             </button>
           </div>
@@ -216,7 +218,7 @@ export function ProfessionCatalog({
                       <button className="btn-small" onClick={handleSaveEdit} disabled={saving}>
                         Αποθήκευση
                       </button>
-                      <button className="btn-small btn-secondary" onClick={() => setEditingId(null)}>
+                      <button className="btn-small btn-secondary" disabled={saving} onClick={cancel}>
                         Άκυρο
                       </button>
                     </div>
@@ -242,6 +244,7 @@ export function ProfessionCatalog({
                     <div className="task-actions">
                       <button
                         className="btn-small"
+                        disabled={saving}
                         onClick={() => {
                           setEditingId(profession.id);
                           setFormData({
