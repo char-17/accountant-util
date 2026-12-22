@@ -342,6 +342,27 @@ export { state } from ${JSON.stringify(stub)};
   await latest.notify([monthly], (item) => `${item.id}:retry`, () => "retry test");
   checkEq("failed OS send is retried", state.calls.length, 2);
 
+  state.calls.length = 0;
+  const backlog = Array.from({ length: 52 }, (_, index) => `period-${index}`);
+  const notifyBatch = (keys) => latest.notify(keys, (key) => key, (key) => `detail ${key}`);
+  state.failNext = true;
+  await notifyBatch(backlog);
+  await notifyBatch([...backlog, backlog[0], `${monthly.id}:retry`]);
+  checkEq("a failed summary is retried as one toast", state.calls.length, 2);
+  checkEq("summary includes only distinct unseen periods", state.calls[1]?.body,
+    "Έχετε 52 νέες υπενθυμίσεις. Δείτε τις στην ενότητα «Ειδοποιήσεις».");
+  checkEq("summary uses the application name", state.calls[1]?.title, "Accountant Util");
+  await act(async () => rootNode.unmount());
+  rootNode = createRoot(container);
+  await render(true);
+  await notifyBatch(backlog);
+  checkEq("every summarized period survives restart without another toast", state.calls.length, 2);
+  await notifyBatch([...backlog, "new-period"]);
+  checkEq("a single new reminder keeps its details", state.calls[2]?.body, "detail new-period");
+  await notifyBatch(["a", "b", "c", "d", "e"]);
+  checkEq("five new reminders trigger one summary", state.calls.length, 4);
+  check("summary starts at five", state.calls[3]?.body.includes("5 νέες υπενθυμίσεις"));
+
   const logEvents = [];
   dom.window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
     if (command === "log_event") logEvents.push(args);

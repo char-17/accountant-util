@@ -13,6 +13,10 @@ export interface DesktopNotificationPayload {
 
 export type NotificationSender = (payload: DesktopNotificationPayload) => void;
 
+// A first launch can uncover months of overdue work. Keep the details in
+// the reminder panel instead of flooding Windows with a toast per period.
+const MAX_INDIVIDUAL_TOASTS = 4;
+
 /**
  * Sends each reminder key once and remembers successful sends.
  *
@@ -35,12 +39,28 @@ export class NotificationDeduper {
     describe: (item: T) => string,
     sender: NotificationSender
   ): number {
-    let sent = 0;
-
+    const pending = new Map<string, T>();
     for (const item of items) {
       const key = keyOf(item);
-      if (this.notified.has(key)) continue;
+      if (!this.notified.has(key) && !pending.has(key)) pending.set(key, item);
+    }
 
+    if (pending.size > MAX_INDIVIDUAL_TOASTS) {
+      try {
+        sender({
+          title: "Accountant Util",
+          body: `Έχετε ${pending.size} νέες υπενθυμίσεις. Δείτε τις στην ενότητα «Ειδοποιήσεις».`,
+        });
+      } catch {
+        return 0;
+      }
+      for (const key of pending.keys()) this.notified.add(key);
+      this.persist();
+      return 1;
+    }
+
+    let sent = 0;
+    for (const [key, item] of pending) {
       this.notified.add(key);
       try {
         sender({ title: "Accountant Util", body: describe(item) });
